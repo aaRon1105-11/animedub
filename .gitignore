@@ -1,0 +1,9 @@
+.venv/
+engines/*/
+work/
+models/
+__pycache__/
+*.pyc
+*.wav
+*.mp4
+*.mkv

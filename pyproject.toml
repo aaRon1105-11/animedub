@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "animedub"
+version = "0.1.0"
+description = "Performance-preserving Japanese-to-English anime dubbing pipeline"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+license = "MIT"
+authors = [{ name = "aaron" }]
+# PyTorch (torch, torchaudio, torchvision) is intentionally omitted here because
+# Blackwell GPUs (sm_120, e.g. RTX 5060 Laptop) require builds from the CUDA 12.8
+# wheel index:
+#   uv pip install torch torchaudio torchvision --index-url https://download.pytorch.org/whl/cu128
+dependencies = [
+    "audio-separator[gpu]",
+    "transformers",
+    "accelerate",
+    "silero-vad",
+    "speechbrain",
+    "scikit-learn",
+    "pyloudnorm",
+    "soundfile",
+    "librosa",
+    "pedalboard",
+    "numpy",
+    "scipy",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["animedub*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
