@@ -31,6 +31,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest"]
+# --enable-prosody: emotion2vec_plus_large via funasr (adds packages only, no version changes)
+emotion = ["funasr>=1.4"]
 
 [project.scripts]
 animedub = "animedub.cli:main"

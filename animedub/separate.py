@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .gpulock import gpu_lock
 from .manifest import Job
+from . import settings
 
 MODELS = Path(os.environ.get("ANIMEDUB_MODELS", Path.home() / ".cache" / "animedub-models"))
 SEPARATOR_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
@@ -24,6 +25,12 @@ SR = 48000
 # Overlap 2 was 21.7 s but only 33.8 dB SNR, so it is not the default.
 MDXC_PARAMS = {"segment_size": 256, "override_model_segment_size": False,
                "batch_size": None, "overlap": 4, "pitch_shift": 0}
+
+
+def _prep_signature(job: Job) -> dict:
+    """Include separation parameters so resumed jobs never reuse mismatched stems."""
+    return {"source": job.source, "clip_start": job.clip_start, "clip_dur": job.clip_dur,
+            "overlap": settings.get(job, "sep_overlap")}
 
 
 def extract_clip(job: Job, dest: Path) -> None:
@@ -65,12 +72,15 @@ def prepare(job: Job) -> None:
     clip, vocals, inst = wd / "clip.wav", wd / "vocals.wav", wd / "instrumental.wav"
     job.paths.update(clip=str(clip), vocals=str(vocals), instrumental=str(inst))
 
-    meta = {"source": job.source, "clip_start": job.clip_start, "clip_dur": job.clip_dur}
+    overlap = settings.get(job, "sep_overlap")
+    meta = _prep_signature(job)
     prep_path = wd / "prep.json"
     try:
         prev = json.loads(prep_path.read_text(encoding="utf-8")) if prep_path.exists() else None
     except (OSError, json.JSONDecodeError):
         prev = None
+    if prev is not None and "overlap" not in prev:
+        prev = {**prev, "overlap": MDXC_PARAMS["overlap"]}   # stems made before the flag existed
     if prev != meta:
         # Source or clip window changed (or no prep record yet): remove stale stems only.
         for p in (clip, vocals, inst):
@@ -92,7 +102,7 @@ def prepare(job: Job) -> None:
     with gpu_lock("separate"):
         sep = Separator(model_file_dir=str(MODELS / "separator"), output_dir=str(wd),
                         output_format="WAV", log_level=30,
-                        use_autocast=True, mdxc_params=MDXC_PARAMS)
+                        use_autocast=True, mdxc_params={**MDXC_PARAMS, "overlap": overlap})
         try:
             sep.load_model(SEPARATOR_MODEL)
             files = sep.separate(str(clip))

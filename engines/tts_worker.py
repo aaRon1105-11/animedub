@@ -109,14 +109,31 @@ def main() -> int:
                     continue
                 try:
                     Path(out).parent.mkdir(parents=True, exist_ok=True)
+                    # Emotion source: an 8-float vector OR an audio prompt, never both
+                    # (infer_v2_5 drops the audio prompt whenever a vector is given).
+                    # emo_alpha scales either one exactly once: the audio prompt via
+                    # merge_emovec, the vector by x*alpha before mixing. The vector's
+                    # sum must stay <= 1 or (1 - sum) subtracts the speaker's own
+                    # emotion, so it goes through the library's normalize_emo_vec
+                    # (per-emotion bias + sum capped at 0.8), which infer() itself
+                    # never calls.
+                    emo_vec = req.get("emo_vector")
+                    emo_audio = req.get("emo")
+                    if emo_vec is not None:
+                        emo_vec = [min(1.0, max(0.0, float(v))) for v in emo_vec]
+                        if len(emo_vec) != 8:
+                            raise ValueError(f"emo_vector needs 8 floats, got {len(emo_vec)}")
+                        if req.get("emo_normalize", True):
+                            emo_vec = tts.normalize_emo_vec(emo_vec, apply_bias=True)
+                        emo_audio = None
                     result = tts.infer(
                         req["spk"],
                         text,
                         out,
                         req.get("lang", "EN"),
-                        emo_audio_prompt=req.get("emo"),
+                        emo_audio_prompt=emo_audio,
                         emo_alpha=float(req.get("emo_alpha", 1.0)),
-                        emo_vector=None,
+                        emo_vector=emo_vec,
                         use_emo_text=False,
                         emo_text=None,
                         use_random=False,
@@ -143,6 +160,7 @@ def main() -> int:
                         "id": request_id, "ok": True, "out": out, "sec": sec,
                         "wall": round(time.perf_counter() - request_start, 3),
                         "error": None,
+                        "emo_vector": None if emo_vec is None else [round(float(v), 4) for v in emo_vec],
                     }
                 except Exception as exc:
                     gc.collect()

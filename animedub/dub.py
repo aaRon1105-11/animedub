@@ -5,8 +5,12 @@ performance or like a text-to-speech reading, so the policy lives here:
 
   * voice   = the speaker's reference clip (built by speakers.assign), so a
               character keeps one consistent timbre across the episode;
-  * emotion = the ORIGINAL Japanese line itself, passed to IndexTTS as the
-              emotion prompt, so a whisper stays a whisper and a shout a shout;
+  * emotion = by default the ORIGINAL Japanese line itself, passed to
+              IndexTTS as the emotion prompt, so a whisper stays a whisper and
+              a shout a shout. With emo_route vector/auto (settings.py) a line
+              may instead get an 8-float emotion vector (emotion2vec prior,
+              refined by the translator): short lines and lines buried in
+              music give the audio encoder too little clean voice to read;
   * timing  = IndexTTS's duration_factor is corrected once from the first
               take (it changes pacing naturally, unlike a time-stretch); what
               is left is handled by fit.fit within its speed caps; a line that
@@ -25,11 +29,11 @@ from pathlib import Path
 
 import numpy as np
 
-from . import audio, fit, levels, translate
+from . import audio, fit, levels, settings, translate
 from .manifest import Job, Segment
 
 EMO_PAD = 0.05            # seconds of context around the original line for the emotion prompt
-EMO_ALPHA = 0.9           # slightly under 1: full strength exaggerates short prompts
+EMO_ALPHA = 0.9           # baseline default; the live value is settings "emo_alpha"
 MIN_DF, MAX_DF = 0.80, 1.25   # duration_factor limits: beyond these IndexTTS sounds rushed/dragged
 SHORTEN_ROUNDS = 1        # how many times a too-long line may be re-translated
 MAX_CONSECUTIVE_FAILS = 3 # this many TTS errors in a row = the engine is down, stop
@@ -85,17 +89,57 @@ def _speaker_ref(job: Job, s: Segment, emo: str) -> str:
     return emo
 
 
-def _take(worker, job: Job, s: Segment, spk: str, emo: str, df: float, tag: str) -> np.ndarray | None:
+def _vector_for(s: Segment) -> list[float] | None:
+    """The line's emotion vector: the translator's refined one, else the
+    emotion2vec prior from prosody.py, else none."""
+    if s.emo_vector and len(s.emo_vector) == 8:
+        return [float(v) for v in s.emo_vector]
+    prior = (s.prosody or {}).get("emo_prior")
+    return [float(v) for v in prior] if prior and len(prior) == 8 else None
+
+
+def route(job: Job, s: Segment) -> tuple[str, str]:
+    """("audio" | "vector", reason). Audio is the baseline. "vector" sends the
+    emotion vector whenever there is one; "auto" keeps the audio prompt for
+    lines long and clean enough for the emotion encoder and falls back to the
+    vector for short ones and ones with heavy music bleed."""
+    mode = settings.get(job, "emo_route")
+    vec = _vector_for(s)
+    if mode == "audio":
+        return "audio", "route=audio"
+    if vec is None:
+        return "audio", "no emotion vector"
+    if mode == "vector":
+        return "vector", "route=vector"
+    min_dur = float(settings.get(job, "min_emo_audio_dur"))
+    if s.dur < min_dur:
+        return "vector", f"short ({s.dur:.2f}s < {min_dur:g}s)"
+    snr_min = settings.get(job, "snr_fallback_db")
+    snr = (s.prosody or {}).get("vocal_snr_db")
+    if snr_min is not None and snr is not None and snr < float(snr_min):
+        return "vector", f"bleed (SNR {snr:.1f} < {float(snr_min):g} dB)"
+    return "audio", "clean"
+
+
+def _take(worker, job: Job, s: Segment, spk: str, emo: str, df: float, tag: str,
+          emo_vector: list[float] | None = None) -> np.ndarray | None:
     out = job.wd / "tts" / f"{s.id:04d}_{tag}.wav"
     out.parent.mkdir(parents=True, exist_ok=True)
+    alpha = float(settings.get(job, "emo_alpha"))
     try:
-        r = worker.synth(s.en, spk=spk, out=str(out), emo=emo, emo_alpha=EMO_ALPHA, duration_factor=df)
+        if emo_vector is not None:
+            r = worker.synth(s.en, spk=spk, out=str(out), emo=None, emo_alpha=alpha,
+                             duration_factor=df, emo_vector=emo_vector)
+        else:
+            r = worker.synth(s.en, spk=spk, out=str(out), emo=emo, emo_alpha=alpha, duration_factor=df)
     except (TimeoutError, RuntimeError, OSError) as e:   # one bad line must not sink the episode
         r = {"ok": False, "error": (str(e).splitlines() or [type(e).__name__])[0]}
     if not r.get("ok"):
         s.notes.append(f"tts failed: {r.get('error')}")
         return None
     s.tts_path = str(out)
+    s.tts_params = {**(s.tts_params or {}), "emo_alpha": alpha, "duration_factor": round(df, 3),
+                    "sent_vector": r.get("emo_vector")}
     x, _ = audio.read(out, sr=job.sr, channels=1)
     x = fit.trim_silence(x, job.sr)
     if len(x) == 0:
@@ -105,12 +149,19 @@ def _take(worker, job: Job, s: Segment, spk: str, emo: str, df: float, tag: str)
     return x
 
 
-def _dub_line(worker, job: Job, s: Segment, max_dur: float, voc: np.ndarray, vsr: int) -> fit.FitResult | None:
-    """One line: take, correct the pacing once, fit. Returns None on TTS failure."""
+def _dub_line(worker, job: Job, s: Segment, max_dur: float, voc: np.ndarray, vsr: int,
+             cand: int = 0) -> fit.FitResult | None:
+    """One line: take, correct the pacing once, fit. Returns None on TTS failure.
+    `cand` > 0 makes an extra best-of-N candidate (own file names; IndexTTS
+    samples, so each take differs)."""
     emo = _emotion_ref(job, s, voc, vsr)
     spk = _speaker_ref(job, s, emo)
+    how, why = route(job, s)
+    vec = _vector_for(s) if how == "vector" else None
+    s.tts_params = {"route": how, "route_reason": why}
+    pre = f"c{cand}" if cand else ""
     df = 1.0
-    x = _take(worker, job, s, spk, emo, df, "a")
+    x = _take(worker, job, s, spk, emo, df, pre + "a", vec)
     if x is None:
         return None
     d = len(x) / job.sr
@@ -123,19 +174,19 @@ def _dub_line(worker, job: Job, s: Segment, max_dur: float, voc: np.ndarray, vsr
     if want and d > 0:
         df = float(np.clip(df * want / d, MIN_DF, MAX_DF))
         if abs(df - 1.0) >= 0.03:
-            y = _take(worker, job, s, spk, emo, df, f"b{df:.2f}")
+            y = _take(worker, job, s, spk, emo, df, f"{pre}b{df:.2f}", vec)
             if y is not None and len(y):
                 x = y
                 s.notes.append(f"duration_factor {df:.2f}")
     return fit.fit(x, job.sr, target=s.dur, max_dur=max_dur)
 
 
-def _finish(job: Job, s: Segment, r: fit.FitResult, ref_line: np.ndarray) -> None:
+def _finish(job: Job, s: Segment, r: fit.FitResult, ref_line: np.ndarray, path: Path | None = None) -> None:
     if len(r.audio) == 0:                      # never publish an empty line: keep the Japanese
         s.status, s.fitted_path = "needs_review", None
         return
     out, g = levels.match(r.audio, ref_line, job.sr)
-    p = job.wd / "lines" / f"{s.id:04d}.wav"
+    p = path or job.wd / "lines" / f"{s.id:04d}.wav"
     p.parent.mkdir(parents=True, exist_ok=True)
     audio.write(p, out, job.sr)
     s.fitted_path, s.stretch = str(p), round(r.stretch, 3)
@@ -147,11 +198,73 @@ def _finish(job: Job, s: Segment, r: fit.FitResult, ref_line: np.ndarray) -> Non
         s.notes.append(f"fit: {r.verdict} ({r.natural_dur:.2f}s for {s.dur:.2f}s line)")
 
 
+def expressive_ids(job: Job) -> set[int]:
+    """The rerank_top_pct most expressive speech lines: rank by the sum of the
+    z-scores of f0 range and |level vs speaker median| (prosody.py). These are
+    the lines where a flat take hurts most, so they get best-of-N takes."""
+    n = int(settings.get(job, "rerank_n"))
+    pct = float(settings.get(job, "rerank_top_pct"))
+    if n <= 1 or pct <= 0:
+        return set()
+    rows = [(s.id, (s.prosody or {}).get("f0_range_st"), (s.prosody or {}).get("db_delta"))
+            for s in job.speech_segments() if s.en.strip()]
+    if not rows:
+        return set()
+
+    def z(vals):
+        a = np.array([np.nan if v is None else float(v) for v in vals])
+        ok = np.isfinite(a)
+        if ok.sum() < 2 or np.nanstd(a) < 1e-9:
+            return np.zeros(len(a))
+        return np.where(ok, (a - np.nanmean(a)) / np.nanstd(a), 0.0)
+
+    score = z([r[1] for r in rows]) + z([None if r[2] is None else abs(r[2]) for r in rows])
+    k = max(1, int(round(pct * len(rows))))
+    order = np.argsort(-score, kind="stable")[:k]
+    return {rows[i][0] for i in order}
+
+
+def _extra_candidates(worker, job: Job, s: Segment, first: fit.FitResult, max_dur: float,
+                      voc: np.ndarray, vsr: int, n: int) -> None:
+    """Make takes 2..n of an already finished line and save every candidate
+    (level-matched, as it would be published) for rerank.py. The published
+    line stays candidate 0 until rerank picks another, so skipping the
+    rerank stage still gives a complete dub."""
+    ref_line = audio.slice_sec(voc, vsr, s.start, s.end)
+    cdir = job.wd / "lines" / "cand"
+    keep_status, keep_path, keep_stretch = s.status, s.fitted_path, s.stretch
+    keep_tts, keep_params, keep_notes = s.tts_path, dict(s.tts_params or {}), list(s.notes)
+    cands = []
+    p0 = cdir / f"{s.id:04d}_0.wav"
+    _finish(job, s, first, ref_line, p0)
+    cands.append({"path": str(p0), "verdict": first.verdict, "stretch": round(first.stretch, 3),
+                  "tts_path": keep_tts, "tts_params": keep_params})
+    for k in range(1, n):
+        r = _dub_line(worker, job, s, max_dur, voc, vsr, cand=k)
+        if r is None or len(r.audio) == 0:
+            continue
+        pk = cdir / f"{s.id:04d}_{k}.wav"
+        _finish(job, s, r, ref_line, pk)
+        cands.append({"path": str(pk), "verdict": r.verdict, "stretch": round(r.stretch, 3),
+                      "tts_path": s.tts_path, "tts_params": dict(s.tts_params or {})})
+    s.status, s.fitted_path, s.stretch = keep_status, keep_path, keep_stretch
+    s.tts_path, s.notes = keep_tts, keep_notes
+    s.tts_params = {**keep_params, "candidates": cands}
+
+
 def run(job: Job, worker, context: str = "", glossary: str = "", model: str = translate.DEFAULT_MODEL) -> dict:
     """Dub every translated speech line. Resumable: fitted lines are skipped."""
     voc, vsr = audio.read(job.path("vocals"), sr=job.sr, channels=1)
     room = slots(job)
-    counts = {"fitted": 0, "needs_review": 0, "failed": 0, "shortened": 0}
+    counts = {"fitted": 0, "needs_review": 0, "failed": 0, "shortened": 0, "candidates": 0}
+    rerank = expressive_ids(job)
+    n_takes = int(settings.get(job, "rerank_n"))
+
+    def finish(s: Segment, r: fit.FitResult) -> None:
+        _finish(job, s, r, audio.slice_sec(voc, vsr, s.start, s.end))
+        if s.id in rerank and s.fitted_path:
+            _extra_candidates(worker, job, s, r, room[s.id], voc, vsr, n_takes)
+            counts["candidates"] += len((s.tts_params or {}).get("candidates", []))
 
     def todo():
         return [s for s in job.speech_segments()
@@ -176,7 +289,7 @@ def run(job: Job, worker, context: str = "", glossary: str = "", model: str = tr
             if r.verdict == "too_long" and round_ < SHORTEN_ROUNDS:
                 held[s.id] = r                     # ask for a shorter line, retake next round
                 continue
-            _finish(job, s, r, audio.slice_sec(voc, vsr, s.start, s.end))
+            finish(s, r)
             job.save()
         if not held:
             break
@@ -194,7 +307,7 @@ def run(job: Job, worker, context: str = "", glossary: str = "", model: str = tr
                 # result, so publish the best take we have (as needs_review).
                 s.en, s.tts_path = before[i]
                 s.notes.append("shorten: no new text")
-                _finish(job, s, r, audio.slice_sec(voc, vsr, s.start, s.end))
+                finish(s, r)
         counts["shortened"] += len(pending)
         job.save()
 

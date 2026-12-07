@@ -14,7 +14,7 @@ import re
 
 import numpy as np
 
-from . import audio, music, segment
+from . import audio, music, segment, settings
 from .gpulock import gpu_lock
 from .manifest import Job, Segment
 
@@ -128,7 +128,7 @@ def transcribe(job: Job) -> None:
     Always overwrites job.segments (and any prior translations or edits) so
     re-running ASR produces a clean transcript from the vocal stem.
     """
-    regions = segment.merge(segment.vad_regions(job.paths["vocals"]))
+    regions = segment.merge(segment.vad_regions(job.paths["vocals"]), gap=settings.get(job, "vad_merge_gap"))
     x, sr = audio.read(job.paths["vocals"], sr=16000, channels=1)
 
     texts: list[str] = []

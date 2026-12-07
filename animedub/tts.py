@@ -146,10 +146,15 @@ class TTSWorker:
         emo: str | Path | None = None,
         emo_alpha: float = 1.0,
         duration_factor: float = 1.0,
+        emo_vector: list[float] | None = None,
         lang: str = "EN",
         timeout: float = 300,
     ) -> dict[str, Any]:
-        """Synthesize one line or raise TimeoutError if the worker stops responding."""
+        """Synthesize one line or raise TimeoutError if the worker stops responding.
+
+        Emotion comes from `emo_vector` (8 floats, IndexTTS order) when given,
+        else from the `emo` audio prompt; the worker never mixes the two. The
+        response's "emo_vector" is the vector after normalisation."""
         if self._closed:
             raise RuntimeError("TTS worker is closed")
         if self._proc.poll() is not None:
@@ -169,6 +174,7 @@ class TTSWorker:
             "spk": os.path.abspath(os.fspath(spk)),
             "emo": None if emo is None else os.path.abspath(os.fspath(emo)),
             "emo_alpha": float(emo_alpha),
+            "emo_vector": None if emo_vector is None else [float(v) for v in emo_vector],
             "duration_factor": float(duration_factor),
             "out": os.path.abspath(os.fspath(out)),
             "lang": lang,

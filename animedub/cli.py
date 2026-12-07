@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import importlib
 import re
 import shutil
 import sys
@@ -12,7 +14,7 @@ from pathlib import Path
 
 from .manifest import Job
 
-STAGES = ("prepare", "asr", "speakers", "translate", "dub", "mix", "mux")
+STAGES = ("prepare", "asr", "speakers", "prosody", "director", "translate", "dub", "rerank", "mix", "mux")
 
 
 def _configure_utf8() -> None:
@@ -76,15 +78,27 @@ def _reset_from(job: Job, stage: str) -> None:
         job.speakers = {}
         for s in job.segments:
             s.speaker = None
+    elif stage == "prosody":
+        for s in job.segments:
+            s.prosody = None
+        job.stats.pop("prosody", None)
+    elif stage == "director":
+        job.director = {}
+        for s in job.segments:
+            if s.ja_raw is not None:
+                s.ja = s.ja_raw
+                s.ja_raw = None
     elif stage == "translate":
         for s in job.speech_segments():
             s.en = ""
             s.status = "new"
+            s.emo_vector = None
     elif stage == "dub":
         for s in job.speech_segments():
             s.fitted_path = None
             s.tts_path = None
             s.stretch = None
+            s.tts_params = None
             s.status = "translated" if s.en else "new"
 
 
@@ -93,7 +107,16 @@ def _should_skip(job: Job, stage: str, forced_stage: str | None, asr_ran: bool =
         return False
     if stage == "prepare":
         v, i = job.paths.get("vocals"), job.paths.get("instrumental")
-        return bool(v and i and Path(v).exists() and Path(i).exists())
+        if not (v and i and Path(v).exists() and Path(i).exists()):
+            return False
+        # Stems made with other separation settings (e.g. a new --sep-overlap) are redone.
+        from .separate import _prep_signature
+        try:
+            saved = json.loads((job.wd / "prep.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return True                     # stems from before prep.json existed: keep them
+        want = _prep_signature(job)
+        return all(saved.get(k, 4 if k == "overlap" else None) == want[k] for k in want)
     if stage == "asr":
         return bool(job.segments)
     if stage == "speakers":
@@ -102,7 +125,30 @@ def _should_skip(job: Job, stage: str, forced_stage: str | None, asr_ran: bool =
         return bool(job.speakers)
     if stage == "translate":
         return all(bool(s.en) for s in job.speech_segments())
+    if stage == "prosody":
+        return all(isinstance(s.prosody, dict) for s in job.speech_segments())
+    if stage == "director":
+        return bool(job.director)
     return False
+
+
+def _setting_overrides(args: argparse.Namespace) -> dict:
+    values = {key: getattr(args, flag, None) for flag, key in (
+        ("sep_overlap", "sep_overlap"), ("vad_merge_gap", "vad_merge_gap"),
+        ("enable_prosody", "enable_prosody"), ("enable_director", "enable_director"),
+        ("emo_alpha", "emo_alpha"), ("emo_route", "emo_route"),
+        ("min_emo_audio_dur", "min_emo_audio_dur"), ("snr_fallback_db", "snr_fallback_db"),
+        ("rerank_n", "rerank_n"), ("rerank_top_pct", "rerank_top_pct"),
+    )}
+    if values["snr_fallback_db"] is not None and values["snr_fallback_db"].lower() != "none":
+        values["snr_fallback_db"] = float(values["snr_fallback_db"])
+    return values
+
+
+def _apply_args(job: Job, args: argparse.Namespace) -> None:
+    from . import settings
+    settings.apply(job, _setting_overrides(args))
+    job.save()
 
 
 def _run_stage(
@@ -116,6 +162,7 @@ def _run_stage(
     speaker_threshold: float | None = None,
     verbose: bool = False,
     no_preflight: bool = False,
+    series_state: Path | None = None,
 ) -> int:
     if name in ("translate", "dub"):
         if err := _require_tool("claude", "required for translate/dub"):
@@ -148,6 +195,22 @@ def _run_stage(
                 speakers.assign(job, device="cpu")
             else:
                 speakers.assign(job, threshold=speaker_threshold, device="cpu")
+        elif name == "prosody":
+            if not job.settings.get("enable_prosody", False):
+                print("[prosody] skipped (disabled)")
+                return 0
+            if not no_preflight:
+                from . import preflight
+                if not preflight.confirm(name):
+                    return 3
+            prosody = importlib.import_module("animedub.prosody")
+            prosody.run(job)
+        elif name == "director":
+            if not job.settings.get("enable_director", False):
+                print("[director] skipped (disabled)")
+                return 0
+            director = importlib.import_module("animedub.director")
+            director.run(job, context=context, glossary=glossary, model=model, series_state=series_state)
         elif name == "translate":
             from . import dub
             dub.translate_stage(job, context=context, glossary=glossary, model=model)
@@ -163,6 +226,13 @@ def _run_stage(
             print(f"[{name}] {dt:.1f} s")
             print(f"  {counts}")
             return 0
+        elif name == "rerank":
+            from . import settings
+            if settings.get(job, "rerank_n") <= 1:
+                print("[rerank] skipped (disabled)")
+                return 0
+            rerank = importlib.import_module("animedub.rerank")
+            rerank.run(job)
         elif name == "mix":
             from . import mix
             mix.render(job)
@@ -229,6 +299,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     else:
         job = Job(source=video_abs, clip_start=args.start, clip_dur=args.dur, workdir=str(wd))
 
+    _apply_args(job, args)
+    job._series_state = Path(args.series_state) if args.series_state else None
+
     asr_ran = False
     for stage in STAGES[from_idx : to_idx + 1]:
         if _should_skip(job, stage, args.from_stage, asr_ran=asr_ran):
@@ -243,6 +316,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             speaker_threshold=args.speaker_threshold,
             verbose=getattr(args, "verbose", False),
             no_preflight=getattr(args, "no_preflight", False),
+            series_state=Path(args.series_state) if args.series_state else None,
         )
         if rc != 0:
             return rc
@@ -268,6 +342,8 @@ def cmd_stage(args: argparse.Namespace) -> int:
         return 1
 
     job = Job.load(wd)
+    _apply_args(job, args)
+    job._series_state = Path(args.series_state) if args.series_state else None
     out_path = Path(args.out).resolve() if args.out else None
     return _run_stage(
         args.name,
@@ -279,6 +355,7 @@ def cmd_stage(args: argparse.Namespace) -> int:
         speaker_threshold=args.speaker_threshold,
         verbose=getattr(args, "verbose", False),
         no_preflight=getattr(args, "no_preflight", False),
+        series_state=Path(args.series_state) if args.series_state else None,
     )
 
 
@@ -300,6 +377,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             try:
                 j = Job.load(mf.parent)
                 print(f"{mf.parent}: {len(j.segments)} segments ({j.source})")
+                print(f"  Settings: {_nondefault_settings(j)}")
             except Exception as exc:
                 print(f"{mf.parent}: unreadable ({exc})")
         return 0
@@ -313,6 +391,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     dur_str = f"{job.clip_dur:g}s" if job.clip_dur is not None else "end"
     print(f"Job: {wd}")
     print(f"Source: {job.source} (start={job.clip_start:g}s, dur={dur_str})")
+    print("Settings: " + _nondefault_settings(job))
 
     headers = ("id", "start-end", "kind", "speaker", "status", "stretch", "ja", "en", "notes")
     rows: list[tuple[str, ...]] = []
@@ -374,6 +453,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _nondefault_settings(job: Job) -> str:
+    from . import settings
+    custom = {k: v for k, v in job.settings.items() if k in settings.DEFAULTS and v != settings.DEFAULTS[k]}
+    return ", ".join(f"{k}={v}" for k, v in sorted(custom.items())) or "defaults"
+
+
 def cmd_compare(args: argparse.Namespace) -> int:
     if err := _require_tool("ffmpeg", "required for audio extraction and muxing"):
         print(err, file=sys.stderr)
@@ -418,6 +503,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--from", dest="from_stage", choices=STAGES, default=None, help="Force re-running from stage")
     p_run.add_argument("--to", dest="to_stage", choices=STAGES, default=None, help="Stop after stage")
     p_run.add_argument("--speaker-threshold", type=float, default=None, help="Speaker clustering cosine threshold")
+    _add_emotion_flags(p_run)
     p_run.add_argument("--no-preflight", action="store_true", help="Skip GPU/RAM preflight checks")
     p_run.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS, help="Print full tracebacks")
     p_run.set_defaults(func=cmd_run)
@@ -435,6 +521,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_stage.add_argument("--context", default="", help="Series/scene context for translation")
     p_stage.add_argument("--model", default="sonnet", help="Claude model for translation (default: sonnet)")
     p_stage.add_argument("--speaker-threshold", type=float, default=None, help="Speaker clustering cosine threshold")
+    _add_emotion_flags(p_stage)
     p_stage.add_argument("--no-preflight", action="store_true", help="Skip GPU/RAM preflight checks")
     p_stage.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS, help="Print full tracebacks")
     p_stage.set_defaults(func=cmd_stage)
@@ -447,6 +534,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_compare.set_defaults(func=cmd_compare)
 
     return parser
+
+
+def _add_emotion_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--sep-overlap", type=int, default=None)
+    parser.add_argument("--vad-merge-gap", type=float, default=None)
+    parser.add_argument("--enable-prosody", default=None, action="store_const", const=True)
+    parser.add_argument("--enable-director", default=None, action="store_const", const=True)
+    parser.add_argument("--emo-alpha", type=float, default=None)
+    parser.add_argument("--emo-route", choices=("audio", "vector", "auto"), default=None)
+    parser.add_argument("--min-emo-audio-dur", type=float, default=None)
+    parser.add_argument("--snr-fallback-db", default=None)
+    parser.add_argument("--rerank-n", type=int, default=None)
+    parser.add_argument("--rerank-top-pct", type=float, default=None)
+    parser.add_argument("--series-state", type=Path, default=None)
 
 
 def main(argv: list[str] | None = None) -> int:

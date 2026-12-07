@@ -54,10 +54,10 @@ def vad_regions(vocals_path: str) -> list[tuple[float, float]]:
     return [(float(t["start"]), float(t["end"])) for t in ts]
 
 
-def merge(regions: list[tuple[float, float]]) -> list[tuple[float, float]]:
+def merge(regions: list[tuple[float, float]], gap: float = MERGE_GAP) -> list[tuple[float, float]]:
     out: list[list[float]] = []
     for s, e in regions:
-        if out and s - out[-1][1] < MERGE_GAP and e - out[-1][0] <= MAX_LINE:
+        if out and s - out[-1][1] < gap and e - out[-1][0] <= MAX_LINE:
             # Contained regions must not shrink the enclosing span's end.
             out[-1][1] = max(out[-1][1], e)
         else:

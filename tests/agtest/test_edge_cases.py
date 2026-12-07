@@ -44,7 +44,7 @@ def test_edge_clip_with_no_speech(tmp_path, monkeypatch):
 
     dub.translate_stage(job)
     counts = dub.run(job, UnusedWorker())
-    assert counts == {"fitted": 0, "needs_review": 0, "failed": 0, "shortened": 0}
+    assert counts == {"fitted": 0, "needs_review": 0, "failed": 0, "shortened": 0, "candidates": 0}
     out_wav = mix.render(job)
     assert out_wav.exists()
     out, _ = audio.read(out_wav, sr=SR)

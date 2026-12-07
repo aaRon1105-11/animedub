@@ -19,6 +19,7 @@ STAGE_VRAM_MB = {
     "dub": 5800,
     "prepare": 3500,
     "asr": 3000,
+    "prosody": 2500,
 }
 MIN_RAM_MB = 2500
 TIMEOUT_SEC = 10
