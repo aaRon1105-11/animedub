@@ -212,12 +212,29 @@ def check(stage: str) -> list[str]:
     return warnings
 
 
+def _interactive() -> bool:
+    """True only when a person can answer. On Windows the NUL device reports
+    isatty() == True, so `< /dev/null` / `< NUL` would prompt, read EOF and
+    abort an unattended run; ask the console API instead."""
+    if not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import msvcrt
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return True                       # no real descriptor: trust isatty()
+    mode = ctypes.c_ulong()
+    return bool(ctypes.windll.kernel32.GetConsoleMode(ctypes.c_void_p(handle), ctypes.byref(mode)))
+
+
 def confirm(stage: str) -> bool:
     """Print preflight warnings to stderr and prompt on TTY; return True to proceed."""
     warnings = check(stage)
     for w in warnings:
         print(f"preflight: {w}", file=sys.stderr)
-    if all(w.startswith(INFO) for w in warnings) or not sys.stdin.isatty():
+    if all(w.startswith(INFO) for w in warnings) or not _interactive():
         return True
     try:
         ans = input("Continue anyway? [y/N] ")
