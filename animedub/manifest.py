@@ -29,6 +29,12 @@ class Segment:
     stretch: float | None = None     # speed factor applied (>1 = faster)
     status: str = "new"              # new | translated | synthesized | fitted | needs_review
     notes: list[str] = field(default_factory=list)
+    # --- emotion pipeline (all optional; absent in jobs made before 2026-12-07) ---
+    ja_raw: str | None = None        # ASR text before director asr_fixes were applied
+    prosody: dict | None = None      # prosody.py: how the Japanese line was said
+    emo_vector: list[float] | None = None  # 8 floats [happy, angry, sad, afraid,
+                                     # disgusted, melancholic, surprised, calm]; set by translate
+    tts_params: dict | None = None   # what dub.py actually sent to IndexTTS for the kept take
 
     @property
     def dur(self) -> float:
@@ -46,6 +52,9 @@ class Job:
     paths: dict[str, str] = field(default_factory=dict)
     speakers: dict[str, dict] = field(default_factory=dict)  # id -> {"name", "ref"}
     segments: list[Segment] = field(default_factory=list)
+    settings: dict = field(default_factory=dict)   # per-job options, see settings.py
+    stats: dict = field(default_factory=dict)      # episode-level measurements (prosody.py)
+    director: dict = field(default_factory=dict)   # director.py output (profiles, notes, fixes)
 
     def __post_init__(self) -> None:
         # Keep everything JSON-serialisable and resolve workdir/paths up front
@@ -70,8 +79,11 @@ class Job:
     @classmethod
     def load(cls, workdir: str | Path) -> "Job":
         data = json.loads((Path(workdir) / MANIFEST_NAME).read_text(encoding="utf-8"))
-        segs = [Segment(**s) for s in data.pop("segments", [])]
-        return cls(**data, segments=segs)
+        # Ignore keys this version does not know, so a newer job.json still loads.
+        seg_keys = set(Segment.__dataclass_fields__)
+        segs = [Segment(**{k: v for k, v in s.items() if k in seg_keys}) for s in data.pop("segments", [])]
+        job_keys = set(cls.__dataclass_fields__)
+        return cls(**{k: v for k, v in data.items() if k in job_keys}, segments=segs)
 
     def speech_segments(self) -> list[Segment]:
         return [s for s in self.segments if s.kind == "speech"]
