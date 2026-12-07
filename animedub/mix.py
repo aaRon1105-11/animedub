@@ -100,38 +100,110 @@ def render(job: Job) -> Path:
 
 
 def _match_program_loudness(out: np.ndarray, job: Job, sr: int) -> np.ndarray:
-    """Bring the whole mix to the original clip's integrated loudness, then
-    catch peaks with a limiter at -1 dBFS."""
-    import pedalboard
+    """Bring the whole mix to the original clip's integrated loudness and keep
+    true peaks under TRUE_PEAK_DB. Limiting lowers loudness a little, so the
+    gain is re-measured after each limiter pass (two passes are enough)."""
     import pyloudnorm
 
     orig, _ = audio.read(job.path("clip"), sr=sr, channels=2)
-    if min(len(orig), len(out)) >= sr // 2:          # meter needs >= 0.4 s
-        meter = pyloudnorm.Meter(sr)
-        target = meter.integrated_loudness(orig)
-        current = meter.integrated_loudness(out)
-        if np.isfinite(target) and np.isfinite(current):
-            out = audio.gain_db(out, float(np.clip(target - current, -12, 12)))
-    return limit(out, sr)
+    if min(len(orig), len(out)) < sr // 2:            # meter needs >= 0.4 s
+        return limit(out, sr)
+    meter = pyloudnorm.Meter(sr)
+    target = meter.integrated_loudness(orig)
+    src, total, res = out, 0.0, limit(out, sr)
+    for _ in range(3):
+        current = meter.integrated_loudness(res)
+        if not (np.isfinite(target) and np.isfinite(current)) or abs(target - current) < 0.1:
+            break
+        total = float(np.clip(total + target - current, -12, 12))
+        res = limit(audio.gain_db(src, total), sr)
+    return res
+
+
+LIMIT_ATTACK = 0.005      # look-ahead: gain is fully down when the peak arrives
+LIMIT_HOLD = 0.050        # stay down this long after a peak (no pumping on bursts)
+LIMIT_RELEASE = 0.080     # then ramp back up over this long
+
+
+def _tp_envelope(x: np.ndarray, sr: int, chunk_sec: float = 10.0) -> np.ndarray:
+    """Per-sample true-peak envelope: max |x| over channels and the 4
+    oversampled points around each sample, computed in chunks to bound memory."""
+    n, pad = int(chunk_sec * sr), 64
+    env = np.empty(len(x), "float32")
+    for i in range(0, len(x), n):
+        a, b = max(0, i - pad), min(len(x), i + n + pad)
+        up = np.max(np.abs(audio.resample(x[a:b], sr, sr * 4)), axis=1)
+        k = min(len(x), i + n) - i
+        off = (i - a) * 4
+        seg = up[off: off + 4 * k]
+        seg = np.pad(seg, (0, 4 * k - len(seg)), mode="edge")
+        env[i:i + k] = np.maximum(seg.reshape(k, 4).max(axis=1), np.max(np.abs(x[i:i + k]), axis=1))
+    return env
+
+
+def true_peak(x: np.ndarray, sr: int) -> float:
+    """4x-oversampled peak (linear)."""
+    if len(x) == 0:
+        return 0.0
+    y = x[:, None] if x.ndim == 1 else x
+    return float(_tp_envelope(y, sr).max())
 
 
 def limit(x: np.ndarray, sr: int, ceiling_db: float = TRUE_PEAK_DB) -> np.ndarray:
-    """Peak limiter with a true-peak ceiling.
+    """Transparent look-ahead true-peak limiter: gain is only ever reduced,
+    and only around peaks above the ceiling, so a mix with no peaks passes
+    through bit-for-bit (no make-up gain, unlike pedalboard/JUCE's Limiter,
+    which raised a dub mix by ~5 LU).
 
-    pedalboard's Limiter is sample-peak and has no look-ahead at t=0, so:
-    pre-roll 100 ms of silence (the attack sees the first transient), limit
-    0.5 dB under the ceiling, then measure the 4x-oversampled true peak and
-    trim whatever inter-sample overshoot is left."""
-    import pedalboard
+    The gain each sample needs is min(1, ceiling / true-peak envelope). It is
+    spread by a running minimum over [n - hold, n + attack] and smoothed by a
+    trailing moving average of `attack` samples; that average at a peak only
+    covers samples whose minimum window contains the peak, so the peak is
+    always fully limited. A slower release average on top only lowers gain
+    further. Smoothing the gain can create new inter-sample overshoot of a
+    few hundredths of a dB, so the result is re-checked (up to 3 passes)."""
+    x = np.asarray(x, dtype="float32")
+    if len(x) == 0:
+        return x
+    mono = x.ndim == 1
+    y = x[:, None] if mono else x
+    ceil = 10 ** ((ceiling_db - 0.05) / 20)
+    att = max(1, int(LIMIT_ATTACK * sr))
+    hold = int(LIMIT_HOLD * sr)
+    rel = max(att, int(LIMIT_RELEASE * sr))
 
-    pre = int(0.1 * sr)
-    padded = np.concatenate([np.zeros((pre, x.shape[1]), "float32"), x])
-    lim = pedalboard.Pedalboard([pedalboard.Limiter(threshold_db=ceiling_db - 0.5, release_ms=100)])
-    y = np.ascontiguousarray(lim(np.ascontiguousarray(padded.T), sr).T)[pre:]
-    tp = float(np.max(np.abs(audio.resample(y, sr, sr * 4)))) if len(y) else 0.0
-    if tp > 10 ** (ceiling_db / 20):
-        y = y * (10 ** (ceiling_db / 20) / tp) * 0.999
-    return y.astype("float32")
+    def spread_smooth(g, look, back):
+        # min over [n - back, n + look - 1], then mean over [n - look + 1, n]
+        return _trailing_mean(_window_min(g, back, look - 1), look)
+
+    for _ in range(3):
+        env = _tp_envelope(y, sr)
+        if env.max() <= 10 ** (ceiling_db / 20):
+            break
+        need = np.minimum(1.0, ceil / np.maximum(env, 1e-9)).astype("float32")
+        g = np.minimum(spread_smooth(need, att, hold), spread_smooth(need, rel, hold))
+        y = (y * g[:, None]).astype("float32")
+    else:
+        tp = true_peak(y, sr)                  # last resort, never seen in practice
+        if tp > 10 ** (ceiling_db / 20):
+            y = (y * (10 ** (ceiling_db / 20) / tp * 0.999)).astype("float32")
+    return y[:, 0] if mono else y
+
+
+def _window_min(g: np.ndarray, back: int, ahead: int) -> np.ndarray:
+    """out[n] = min(g[n - back : n + ahead + 1]) (edges clamped)."""
+    from scipy.ndimage import minimum_filter1d
+
+    size = back + ahead + 1
+    # minimum_filter1d centres the window at size // 2 + origin.
+    origin = (size // 2) - back
+    return minimum_filter1d(g, size=size, origin=origin, mode="nearest")
+
+
+def _trailing_mean(g: np.ndarray, n: int) -> np.ndarray:
+    """out[i] = mean(g[i - n + 1 : i + 1]), with g[<0] taken as g[0]."""
+    c = np.concatenate([np.full(n, g[0], dtype="float64"), g.astype("float64")]).cumsum()
+    return ((c[n:] - c[:-n]) / n).astype("float32")
 
 
 def mux(job: Job, out_path: Path | None = None) -> Path:

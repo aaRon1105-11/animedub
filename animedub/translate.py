@@ -13,7 +13,7 @@ import subprocess
 
 from .manifest import Job, Segment
 
-SYLLABLES_PER_SEC = 5.0     # comfortable English dub pace (~4.5-5.5 typical)
+SYLLABLES_PER_SEC = 3.9     # IndexTTS-2.5 EN pace at duration_factor 1.0 (measured median 3.87 syl/s, IQR 3.5-4.3, Dark Summoner 10); 5.0 ran lines ~16% long
 BATCH = 60
 DEFAULT_MODEL = "sonnet"
 

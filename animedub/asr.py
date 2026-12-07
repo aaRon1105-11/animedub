@@ -14,7 +14,7 @@ import re
 
 import numpy as np
 
-from . import audio, segment
+from . import audio, music, segment
 from .gpulock import gpu_lock
 from .manifest import Job, Segment
 
@@ -162,5 +162,7 @@ def transcribe(job: Job) -> None:
 
     segs = segment.build_segments(regions, texts)
     apply_guard(segs, reasons)
+    # Cleanly transcribed lyrics pass the text guard; the stems still give them away.
+    music.mark_songs(segs, music.song_spans(job.paths["vocals"], job.paths["instrumental"]))
     job.segments = segs
     job.save()

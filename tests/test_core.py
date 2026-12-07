@@ -96,3 +96,29 @@ def test_gpu_lock_taken_over_from_dead_owner(tmp_path, monkeypatch):
     with gpulock.gpu_lock("test", poll=0.01):
         assert lock.read_text().split()[0] != "999999"
     assert not lock.exists()
+
+
+def test_limit_is_transparent_below_ceiling():
+    from animedub import mix
+    sr = 48000
+    rng = np.random.default_rng(0)
+    x = (rng.standard_normal((sr * 3, 2)) * 0.05).astype("float32")   # peaks well under -1 dBFS
+    y = mix.limit(x, sr)
+    assert np.allclose(x, y)
+
+
+def test_limit_catches_peaks_without_raising_loudness():
+    import pyloudnorm
+    from animedub import mix
+    sr = 48000
+    rng = np.random.default_rng(1)
+    x = (rng.standard_normal((sr * 5, 2)) * 0.05).astype("float32")
+    x[sr * 2: sr * 2 + 200] *= 30                                       # a loud transient
+    x[:50] = 0.99                                                       # one at t=0 (no look-ahead room)
+    y = mix.limit(x, sr)
+    assert mix.true_peak(y, sr) <= 10 ** (-1.0 / 20) + 1e-4
+    m = pyloudnorm.Meter(sr)
+    assert m.integrated_loudness(y) <= m.integrated_loudness(x) + 0.05
+    # No make-up gain: audio away from the two peaks is bit-for-bit untouched.
+    assert np.array_equal(x[sr // 2: sr * 19 // 10], y[sr // 2: sr * 19 // 10])
+    assert np.array_equal(x[sr * 3:], y[sr * 3:])                       # released fully afterwards
