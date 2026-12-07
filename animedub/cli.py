@@ -115,6 +115,7 @@ def _run_stage(
     out_path: Path | None = None,
     speaker_threshold: float | None = None,
     verbose: bool = False,
+    no_preflight: bool = False,
 ) -> int:
     if name in ("translate", "dub"):
         if err := _require_tool("claude", "required for translate/dub"):
@@ -124,9 +125,17 @@ def _run_stage(
     t0 = time.perf_counter()
     try:
         if name == "prepare":
+            if not no_preflight:
+                from . import preflight
+                if not preflight.confirm(name):
+                    return 3
             from . import separate
             separate.prepare(job)
         elif name == "asr":
+            if not no_preflight:
+                from . import preflight
+                if not preflight.confirm(name):
+                    return 3
             from . import asr
             try:
                 asr.transcribe(job)
@@ -143,6 +152,10 @@ def _run_stage(
             from . import dub
             dub.translate_stage(job, context=context, glossary=glossary, model=model)
         elif name == "dub":
+            if not no_preflight:
+                from . import preflight
+                if not preflight.confirm(name):
+                    return 3
             from . import dub, tts
             with tts.TTSWorker() as w:
                 counts = dub.run(job, w, context=context, glossary=glossary, model=model)
@@ -229,6 +242,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             out_path=out_path,
             speaker_threshold=args.speaker_threshold,
             verbose=getattr(args, "verbose", False),
+            no_preflight=getattr(args, "no_preflight", False),
         )
         if rc != 0:
             return rc
@@ -264,6 +278,7 @@ def cmd_stage(args: argparse.Namespace) -> int:
         out_path=out_path,
         speaker_threshold=args.speaker_threshold,
         verbose=getattr(args, "verbose", False),
+        no_preflight=getattr(args, "no_preflight", False),
     )
 
 
@@ -359,6 +374,33 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_compare(args: argparse.Namespace) -> int:
+    if err := _require_tool("ffmpeg", "required for audio extraction and muxing"):
+        print(err, file=sys.stderr)
+        return 1
+
+    wd = Path(args.workdir).resolve()
+    if not (wd / "job.json").is_file():
+        print(f"error: job.json not found in {wd}", file=sys.stderr)
+        return 1
+
+    from . import evaluate
+
+    out_dir = Path(args.out).resolve() if args.out else None
+    try:
+        report = evaluate.compare(wd, Path(args.reference).resolve(), out_dir)
+    except Exception as exc:
+        print(f"[compare] failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        if getattr(args, "verbose", False):
+            traceback.print_exc()
+        return 1
+
+    print(f"Report: {report['outputs']['report_md']}")
+    print(f"JSON:   {report['outputs']['report_json']}")
+    print(f"Video:  {report['outputs']['ab_mp4']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="animedub", description="Performance-preserving anime dubbing pipeline")
     parser.add_argument("--verbose", action="store_true", help="Print full tracebacks on stage failure")
@@ -376,6 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--from", dest="from_stage", choices=STAGES, default=None, help="Force re-running from stage")
     p_run.add_argument("--to", dest="to_stage", choices=STAGES, default=None, help="Stop after stage")
     p_run.add_argument("--speaker-threshold", type=float, default=None, help="Speaker clustering cosine threshold")
+    p_run.add_argument("--no-preflight", action="store_true", help="Skip GPU/RAM preflight checks")
     p_run.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS, help="Print full tracebacks")
     p_run.set_defaults(func=cmd_run)
 
@@ -392,8 +435,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_stage.add_argument("--context", default="", help="Series/scene context for translation")
     p_stage.add_argument("--model", default="sonnet", help="Claude model for translation (default: sonnet)")
     p_stage.add_argument("--speaker-threshold", type=float, default=None, help="Speaker clustering cosine threshold")
+    p_stage.add_argument("--no-preflight", action="store_true", help="Skip GPU/RAM preflight checks")
     p_stage.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS, help="Print full tracebacks")
     p_stage.set_defaults(func=cmd_stage)
+
+    p_compare = sub.add_parser("compare", help="Evaluate a dubbed job against an official reference video")
+    p_compare.add_argument("workdir", help="Finished job workdir containing job.json")
+    p_compare.add_argument("reference", help="Official reference dub video file")
+    p_compare.add_argument("--out", default=None, help="Output directory (default: WORKDIR/eval)")
+    p_compare.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS, help="Print full tracebacks")
+    p_compare.set_defaults(func=cmd_compare)
 
     return parser
 
