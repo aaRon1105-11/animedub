@@ -55,7 +55,7 @@ def detect_languages(x16: np.ndarray, regions: list[tuple[float, float]]) -> dic
     try:
         longest = sorted(regions, key=lambda r: r[0] - r[1])[:LANG_SAMPLES]
         for s, e in longest:
-            clip = audio.slice_sec(x16, 16000, s, e)[:, 0]
+            clip = audio.slice_sec(x16, 16000, s, min(e, s + 29.0))[:, 0]   # Whisper window is 30 s
             feats = proc(clip, sampling_rate=16000, return_tensors="pt").input_features
             with torch.no_grad():
                 tok = model.detect_language(feats.to("cuda", torch.float16))

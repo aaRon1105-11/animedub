@@ -49,6 +49,7 @@ def vad_regions(vocals_path: str) -> list[tuple[float, float]]:
     ts = get_speech_timestamps(torch.from_numpy(x[:, 0].copy()), model, sampling_rate=16000,
                                threshold=0.45, min_speech_duration_ms=120,
                                min_silence_duration_ms=200, speech_pad_ms=40,
+                               max_speech_duration_s=MAX_LINE,   # Whisper takes <= 30 s; long runs split at pauses
                                return_seconds=True)
     return [(float(t["start"]), float(t["end"])) for t in ts]
 
