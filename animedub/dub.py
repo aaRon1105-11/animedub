@@ -61,7 +61,8 @@ def translate_stage(job: Job, context: str = "", glossary: str = "", model: str 
 
 
 def _emotion_ref(job: Job, s: Segment, voc: np.ndarray, sr: int) -> str:
-    p = job.wd / "emo" / f"{s.id:04d}.wav"
+    # Keyed by the line's bounds too: after an ASR rerun the same id can mean a different line.
+    p = job.wd / "emo" / f"{s.id:04d}_{round(s.start * 1000)}_{round(s.end * 1000)}.wav"
     if not p.exists():
         p.parent.mkdir(parents=True, exist_ok=True)
         audio.write(p, audio.slice_sec(voc, sr, max(0.0, s.start - EMO_PAD), s.end + EMO_PAD), sr)

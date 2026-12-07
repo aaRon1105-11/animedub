@@ -66,7 +66,11 @@ def _job_matches(job: Job, video_abs: str, start: float, dur: float | None) -> b
 
 def _reset_from(job: Job, stage: str) -> None:
     """Clear state owned by `stage` so --from forces re-running from that point."""
-    if stage == "asr":
+    if stage == "prepare":
+        # separate.prepare reuses stems whose prep.json matches; delete them to force a redo.
+        for name in ("clip.wav", "vocals.wav", "instrumental.wav", "prep.json"):
+            (job.wd / name).unlink(missing_ok=True)
+    elif stage == "asr":
         job.segments = []
     elif stage == "speakers":
         job.speakers = {}
