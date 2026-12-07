@@ -47,4 +47,10 @@ def match(dub: np.ndarray, ref: np.ndarray, sr: int) -> tuple[np.ndarray, float]
         centers = (np.arange(SHAPE_PARTS) + 0.5) / SHAPE_PARTS * len(out)
         curve_db = np.interp(np.arange(len(out)), centers, delta)
         out = (out * (10 ** (curve_db / 20))[:, None]).astype("float32")
+        # The shape curve is relative to an unweighted mean of the parts, so it
+        # can move the overall level (a line with one quiet part lifts the
+        # loud ones). Re-lock the voiced level to the reference afterwards.
+        trim = float(np.clip(ref_db - active_level_db(out, sr), -MAX_GAIN_DB - g, MAX_GAIN_DB - g))
+        out = gain_db(out, trim)
+        g += trim
     return out, g

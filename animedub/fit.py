@@ -56,9 +56,12 @@ def stretch(x: np.ndarray, sr: int, factor: float) -> np.ndarray:
         return x
     import pedalboard  # lazy: heavy import
 
-    y = pedalboard.time_stretch(np.ascontiguousarray(x.T), sr, stretch_factor=float(factor),
+    flat = x.ndim == 1
+    x2 = x[:, None] if flat else x
+    y = pedalboard.time_stretch(np.ascontiguousarray(x2.T), sr, stretch_factor=float(factor),
                                 high_quality=True, preserve_formants=True)
-    return np.ascontiguousarray(y.T).astype("float32")
+    y = np.ascontiguousarray(y.T).astype("float32")
+    return y[:, 0] if flat else y
 
 
 def fit(x: np.ndarray, sr: int, target: float, max_dur: float) -> FitResult:
@@ -68,6 +71,8 @@ def fit(x: np.ndarray, sr: int, target: float, max_dur: float) -> FitResult:
     d = len(x) / sr
     if d == 0:
         return FitResult(x, 1.0, "too_short", 0.0, 0.0)
+    if max_dur <= 0 or target <= 0:              # degenerate slot: nothing sensible fits
+        return FitResult(x, 1.0, "too_long", d, d)
 
     factor, verdict = 1.0, "ok"
     if d > max_dur:

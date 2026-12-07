@@ -32,6 +32,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest"]
 
+[project.scripts]
+animedub = "animedub.cli:main"
+
 [tool.setuptools.packages.find]
 include = ["animedub*"]
 

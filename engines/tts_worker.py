@@ -1,0 +1,187 @@
+"""Long-lived IndexTTS 2.5 JSON-lines worker."""
+from __future__ import annotations
+
+import gc
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+PROJECT = Path(__file__).resolve().parents[1]
+INDEX_TTS_DIR = PROJECT / "engines" / "index-tts"
+MODEL_DIR = Path(os.environ.get("ANIMEDUB_MODELS", Path.home() / ".cache" / "animedub-models")) / "indextts"
+CFG_PATH = MODEL_DIR / "config.yaml"
+
+
+def _protocol_json(value: dict[str, Any]) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def main() -> int:
+    real_stdout = sys.stdout
+    sys.stdout = sys.stderr
+
+    sys.path.insert(0, str(PROJECT))
+    sys.path.insert(0, str(INDEX_TTS_DIR))
+    os.chdir(MODEL_DIR)
+    os.environ["PYTHONIOENCODING"] = "utf-8"
+    os.environ["HF_HUB_CACHE"] = str(MODEL_DIR / "hf_cache")
+    os.environ["TRANSFORMERS_CACHE"] = str(MODEL_DIR / "hf_cache")
+    os.environ["HF_HOME"] = str(MODEL_DIR / "hf_cache")
+
+    from animedub.gpulock import gpu_lock
+
+    with gpu_lock("tts"):
+        load_start = time.perf_counter()
+        try:
+            import torch
+
+            from indextts.infer_v2_5 import IndexTTS2
+
+            bf16 = True
+            try:
+                tts = IndexTTS2(
+                    str(CFG_PATH),
+                    str(MODEL_DIR),
+                    use_bf16=True,
+                    device=None,
+                    use_cuda_kernel=None,
+                    use_deepspeed=False,
+                    use_accel=False,
+                    use_torch_compile=False,
+                    use_qwen_emo=False,
+                )
+            except Exception as exc:
+                print(f">> BF16 initialization failed; retrying FP32: {exc!r}", file=sys.stderr)
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                bf16 = False
+                tts = IndexTTS2(
+                    str(CFG_PATH),
+                    str(MODEL_DIR),
+                    use_bf16=False,
+                    device=None,
+                    use_cuda_kernel=None,
+                    use_deepspeed=False,
+                    use_accel=False,
+                    use_torch_compile=False,
+                    use_qwen_emo=False,
+                )
+
+            real_stdout.write(_protocol_json({
+                "ready": True,
+                "load_sec": round(time.perf_counter() - load_start, 3),
+                "bf16": bf16,
+            }) + "\n")
+            real_stdout.flush()
+
+            for line in sys.stdin:
+                if not line.strip():
+                    continue
+                try:
+                    req = json.loads(line)
+                except Exception as exc:
+                    real_stdout.write(_protocol_json({
+                        "id": None, "ok": False, "out": None, "sec": 0.0,
+                        "wall": 0.0, "error": f"invalid JSON: {exc}",
+                    }) + "\n")
+                    real_stdout.flush()
+                    continue
+
+                if req.get("cmd") == "quit":
+                    break
+                request_start = time.perf_counter()
+                request_id = req.get("id")
+                out = str(req["out"])
+                text = str(req.get("text") or "")
+                if not any(ch.isalnum() for ch in text):
+                    # IndexTTS hallucinates ~1.5 s of speech on empty/punctuation-only text.
+                    real_stdout.write(_protocol_json({
+                        "id": request_id, "ok": False, "out": out, "sec": 0.0,
+                        "wall": round(time.perf_counter() - request_start, 3),
+                        "error": "empty text",
+                    }) + "\n")
+                    real_stdout.flush()
+                    continue
+                try:
+                    Path(out).parent.mkdir(parents=True, exist_ok=True)
+                    result = tts.infer(
+                        req["spk"],
+                        text,
+                        out,
+                        req.get("lang", "EN"),
+                        emo_audio_prompt=req.get("emo"),
+                        emo_alpha=float(req.get("emo_alpha", 1.0)),
+                        emo_vector=None,
+                        use_emo_text=False,
+                        emo_text=None,
+                        use_random=False,
+                        interval_silence=200,
+                        verbose=False,
+                        max_text_tokens_per_segment=120,
+                        stream_return=False,
+                        more_segment_before=0,
+                        duration_factor=float(req.get("duration_factor", 1.0)),
+                        text_normalization=True,
+                    )
+                    if result is None:
+                        raise RuntimeError("IndexTTS infer returned no result")
+                    if not Path(out).is_file():
+                        raise RuntimeError("IndexTTS did not create the requested output")
+
+                    import soundfile as sf
+                    info = sf.info(out)
+                    sec = float(info.duration)
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    response = {
+                        "id": request_id, "ok": True, "out": out, "sec": sec,
+                        "wall": round(time.perf_counter() - request_start, 3),
+                        "error": None,
+                    }
+                except Exception as exc:
+                    gc.collect()
+                    try:
+                        import torch
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                    response = {
+                        "id": request_id, "ok": False, "out": out,
+                        "sec": 0.0,
+                        "wall": round(time.perf_counter() - request_start, 3),
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                real_stdout.write(_protocol_json(response) + "\n")
+                real_stdout.flush()
+        except Exception as exc:
+            real_stdout.write(_protocol_json({
+                "ready": False,
+                "load_sec": round(time.perf_counter() - load_start, 3),
+                "error": f"{type(exc).__name__}: {exc}",
+            }) + "\n")
+            real_stdout.flush()
+            return 1
+        finally:
+            try:
+                del tts
+            except (UnboundLocalError, NameError):
+                pass
+            gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -17,13 +17,17 @@ from . import audio
 from .manifest import Job
 
 MUTE_PRE = 0.05      # start muting this long before the segment start
-MUTE_POST = 0.12     # and keep muting this long after its end (catches word tails)
+MUTE_POST = 0.06     # and after its end (VAD already pads speech by 40 ms)
 FADE = 0.02
+KEEP_GAP = 0.01      # a mute never reaches closer than this to a line we keep
+TRUE_PEAK_DB = -1.0
 
 
 def keep_mask(n: int, sr: int, spans: list[tuple[float, float]]) -> np.ndarray:
     """Gain curve: 1 = keep original vocal, 0 = muted (replaced by dub)."""
     mask = np.ones(n, dtype="float32")
+    if n <= 0:
+        return mask
     for s, e in spans:
         a = max(0, int((s - MUTE_PRE) * sr))
         b = min(n, int((e + MUTE_POST) * sr))
@@ -61,12 +65,25 @@ def render(job: Job) -> Path:
         nxt = next((t for t in starts if t > s.start + 1e-3), None)
         if nxt is not None and s.start + len(line) / sr > nxt:
             line = _fade_out(line[: max(0, int((nxt - s.start) * sr))], sr)
-            s.notes.append("cut at next line")
+            if "cut at next line" not in s.notes:
+                s.notes.append("cut at next line")
         placed.append((s.start, s.start + len(line) / sr, line))
 
     # Mute the original voice under the whole dubbed line, including any
-    # time it borrowed past the original line's end.
-    mask = keep_mask(n, sr, [(st, max(en, s.end)) for (st, en, _), s in zip(placed, dubbed)])
+    # time it borrowed past the original line's end, but never into a line
+    # whose original audio we keep (a gasp, a skipped line, a failed dub).
+    dubbed_ids = {s.id for s in dubbed}
+    kept = sorted((k.start, k.end) for k in job.segments if k.id not in dubbed_ids)
+    spans = []
+    for (st, en, _), s in zip(placed, dubbed):
+        a, b = st - MUTE_PRE, max(en, s.end) + MUTE_POST
+        for ks, ke in kept:
+            if ke <= st and ke + KEEP_GAP > a:
+                a = ke + KEEP_GAP
+            if ks >= s.start and ks - KEEP_GAP < b:
+                b = ks - KEEP_GAP
+        spans.append((a + MUTE_PRE, max(a + MUTE_PRE, b - MUTE_POST)))
+    mask = keep_mask(n, sr, spans)
     out = inst + voc * mask[:, None]
     for st, _, line in placed:
         a = int(st * sr)
@@ -95,20 +112,40 @@ def _match_program_loudness(out: np.ndarray, job: Job, sr: int) -> np.ndarray:
         current = meter.integrated_loudness(out)
         if np.isfinite(target) and np.isfinite(current):
             out = audio.gain_db(out, float(np.clip(target - current, -12, 12)))
-    lim = pedalboard.Pedalboard([pedalboard.Limiter(threshold_db=-1.0, release_ms=100)])
-    return np.ascontiguousarray(lim(np.ascontiguousarray(out.T), sr).T)
+    return limit(out, sr)
+
+
+def limit(x: np.ndarray, sr: int, ceiling_db: float = TRUE_PEAK_DB) -> np.ndarray:
+    """Peak limiter with a true-peak ceiling.
+
+    pedalboard's Limiter is sample-peak and has no look-ahead at t=0, so:
+    pre-roll 100 ms of silence (the attack sees the first transient), limit
+    0.5 dB under the ceiling, then measure the 4x-oversampled true peak and
+    trim whatever inter-sample overshoot is left."""
+    import pedalboard
+
+    pre = int(0.1 * sr)
+    padded = np.concatenate([np.zeros((pre, x.shape[1]), "float32"), x])
+    lim = pedalboard.Pedalboard([pedalboard.Limiter(threshold_db=ceiling_db - 0.5, release_ms=100)])
+    y = np.ascontiguousarray(lim(np.ascontiguousarray(padded.T), sr).T)[pre:]
+    tp = float(np.max(np.abs(audio.resample(y, sr, sr * 4)))) if len(y) else 0.0
+    if tp > 10 ** (ceiling_db / 20):
+        y = y * (10 ** (ceiling_db / 20) / tp) * 0.999
+    return y.astype("float32")
 
 
 def mux(job: Job, out_path: Path | None = None) -> Path:
     """Write a video with the English dub as track 1 and the original
     Japanese audio as track 2. The source file is only read."""
     out_path = out_path or job.wd / "dubbed.mp4"
-    head = ["ffmpeg", "-y", "-ss", f"{job.clip_start:.3f}"]
-    if job.clip_dur is not None:
-        head += ["-t", f"{job.clip_dur:.3f}"]
-    head += ["-i", job.source, "-i", str(job.path("dub_mix")), "-i", str(job.path("clip")),
-             "-map", "0:v:0", "-map", "1:a", "-map", "2:a"]
-    tail = ["-c:a", "aac", "-b:a", "192k", "-shortest",
+    head = ["ffmpeg", "-y", "-ss", f"{job.clip_start:.3f}",
+            "-i", job.source, "-i", str(job.path("dub_mix")), "-i", str(job.path("clip")),
+            "-map", "0:v:0", "-map", "1:a", "-map", "2:a",
+            "-map_chapters", "-1", "-map_metadata", "-1"]   # the episode's chapters would span 24 min
+    import soundfile as sf
+    dur = job.clip_dur if job.clip_dur is not None else sf.info(str(job.path("clip"))).duration
+    head += ["-t", f"{dur:.3f}"]                          # output option: cut all streams together
+    tail = ["-c:a", "aac", "-b:a", "192k",
             "-metadata:s:a:0", "language=eng", "-metadata:s:a:0", "title=English (AI dub)",
             "-metadata:s:a:1", "language=jpn", "-metadata:s:a:1", "title=Japanese (original)",
             "-disposition:a:0", "default", "-disposition:a:1", "0", str(out_path)]

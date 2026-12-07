@@ -45,8 +45,8 @@ def mono(x: np.ndarray) -> np.ndarray:
 
 
 def slice_sec(x: np.ndarray, sr: int, start: float, end: float) -> np.ndarray:
-    a = max(0, int(round(start * sr)))
-    b = min(len(x), int(round(end * sr)))
+    a = min(len(x), max(0, int(round(start * sr))))
+    b = max(a, min(len(x), int(round(end * sr))))   # never a negative index
     return x[a:b]
 
 
@@ -54,10 +54,11 @@ def frame_rms_db(x: np.ndarray, sr: int, win: float = 0.025) -> np.ndarray:
     """RMS level per frame in dBFS (mono)."""
     m = mono(x)
     n = max(1, int(win * sr))
-    usable = len(m) // n * n
-    if usable == 0:
+    if len(m) == 0:
         return np.array([-120.0])
-    frames = m[:usable].reshape(-1, n)
+    # Zero-pad the last partial frame instead of dropping it: a short burst at
+    # the very end of a clip must still count (trim_silence relies on it).
+    frames = np.pad(m, (0, -len(m) % n)).reshape(-1, n)
     rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
     return 20 * np.log10(rms + 1e-12)
 

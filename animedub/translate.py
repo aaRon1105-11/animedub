@@ -72,8 +72,9 @@ def _parse_lines(text: str) -> dict[int, str]:
             arr, _ = dec.raw_decode(text, i)
         except json.JSONDecodeError:
             continue
-        if isinstance(arr, list) and all(isinstance(o, dict) and "id" in o for o in arr):
-            return {int(o["id"]): str(o.get("en", "")).strip() for o in arr}
+        if isinstance(arr, list) and arr and all(isinstance(o, dict) and "id" in o for o in arr):
+            # Coerce JSON null to "" so TTS never receives literal "None".
+            return {int(o["id"]): "" if o.get("en") is None else str(o.get("en")).strip() for o in arr}
     raise ValueError(f"no JSON array in model output: {text[:500]}")
 
 
@@ -84,12 +85,23 @@ def _line_payload(s: Segment, slot: float, speaker_names: dict[str, str]) -> dic
 
 def translate(job: Job, slots: dict[int, float], context: str = "", glossary: str = "",
               model: str = DEFAULT_MODEL) -> None:
-    """Fill `en` and `syllable_budget` for every speech segment."""
+    """Fill `en` and `syllable_budget` for speech segments with empty `en`."""
     names = {k: v.get("name", k) for k, v in job.speakers.items()}
     speech = job.speech_segments()
-    done: list[dict] = []
-    for i in range(0, len(speech), BATCH):
-        batch = speech[i:i + BATCH]
+    # Only translate lines without existing English so manual/prior translations stay intact.
+    todo = [s for s in speech if not s.en.strip()]
+    if not todo:
+        return
+    pos = {s.id: idx for idx, s in enumerate(speech)}
+    for i in range(0, len(todo), BATCH):
+        batch = todo[i:i + BATCH]
+        batch_ids = {s.id for s in batch}
+        cutoff = pos[batch[-1].id]
+        done = [
+            {"speaker": names.get(s.speaker or "", s.speaker or "?"), "ja": s.ja, "en": s.en}
+            for s in speech[:cutoff]
+            if s.id not in batch_ids and s.en.strip()
+        ]
         payload = [_line_payload(s, slots[s.id], names) for s in batch]
         prompt = STYLE
         if context:
@@ -102,23 +114,25 @@ def translate(job: Job, slots: dict[int, float], context: str = "", glossary: st
         prompt += "\n\nLines to adapt:\n" + json.dumps(payload, ensure_ascii=False, indent=1)
         out = _parse_lines(_call_claude(prompt, model))
         for s, p in zip(batch, payload):
+            if s.en.strip():
+                continue
             s.syllable_budget = p["syllable_budget"]
             if s.id in out and out[s.id]:
                 s.en = out[s.id]
                 s.status = "translated"
             else:
                 s.notes.append("translation missing")
-            done.append({"speaker": p["speaker"], "ja": s.ja, "en": s.en})
     job.save()
 
 
 def shorten(job: Job, seg_ids: list[int], ratio_needed: dict[int, float], context: str = "",
-            glossary: str = "", model: str = DEFAULT_MODEL) -> None:
+            glossary: str = "", model: str = DEFAULT_MODEL) -> set[int]:
     """Rewrite lines that came out too long. `ratio_needed[id]` is how many
-    times too long the synthesized line was (e.g. 1.4)."""
+    times too long the synthesized line was (e.g. 1.4). Returns the ids changed."""
     names = {k: v.get("name", k) for k, v in job.speakers.items()}
     wanted = set(seg_ids)
     segs = [s for s in job.speech_segments() if s.id in wanted and s.en]
+    changed: set[int] = set()
     for i in range(0, len(segs), BATCH):
         batch = segs[i:i + BATCH]
         payload = []
@@ -138,11 +152,14 @@ def shorten(job: Job, seg_ids: list[int], ratio_needed: dict[int, float], contex
                    "Return the same JSON format.\n" + json.dumps(payload, ensure_ascii=False, indent=1))
         out = _parse_lines(_call_claude(prompt, model))
         for s, p in zip(batch, payload):
-            if out.get(s.id):
-                s.en = out[s.id]
+            new_en = out.get(s.id, "").strip()
+            if new_en and new_en != s.en:
+                s.en = new_en
                 s.syllable_budget = p["syllable_budget"]
                 s.status = "translated"            # must be re-synthesized
                 s.tts_path = s.fitted_path = None
                 s.stretch = None
                 s.notes.append("shortened")
+                changed.add(s.id)
     job.save()
+    return changed

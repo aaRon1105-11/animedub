@@ -13,6 +13,7 @@ Classification:
 from __future__ import annotations
 
 import re
+import unicodedata
 
 import numpy as np
 
@@ -27,6 +28,16 @@ MIN_LINE = 0.25
 # あ え う お ん は ひ ふ へ ほ ぐ く ... small kana, long-vowel and sokuon marks.
 _NV_CHARS = set("あえうおんはひふへほぐくわっぁぃぅぇぉゃゅょーアエウオンハヒフヘホグクワッァィゥェォャュョー")
 _PUNCT = re.compile(r"[\s。、，,.!！?？…‥〜~♪「」『』（）()\-―—・]+")
+_EMOJI_CATS = {"So", "Sk", "Cs"}
+_EMOJI_CHARS = {"\ufe0e", "\ufe0f", "\u200d"}
+
+
+def _strip_emoji(text: str) -> str:
+    # Emoji, pictographs and joiners/selectors are not spoken words.
+    return "".join(
+        ch for ch in text
+        if ch not in _EMOJI_CHARS and unicodedata.category(ch) not in _EMOJI_CATS
+    )
 
 
 def vad_regions(vocals_path: str) -> list[tuple[float, float]]:
@@ -46,14 +57,15 @@ def merge(regions: list[tuple[float, float]]) -> list[tuple[float, float]]:
     out: list[list[float]] = []
     for s, e in regions:
         if out and s - out[-1][1] < MERGE_GAP and e - out[-1][0] <= MAX_LINE:
-            out[-1][1] = e
+            # Contained regions must not shrink the enclosing span's end.
+            out[-1][1] = max(out[-1][1], e)
         else:
             out.append([s, e])
     return [(s, e) for s, e in out if e - s >= MIN_LINE]
 
 
 def classify(ja: str) -> str:
-    t = _PUNCT.sub("", ja)
+    t = _strip_emoji(_PUNCT.sub("", ja))
     if not t:
         return "nonverbal"
     if len(t) <= 4 and set(t) <= _NV_CHARS:
@@ -66,7 +78,8 @@ def classify(ja: str) -> str:
 
 def build_segments(regions: list[tuple[float, float]], texts: list[str]) -> list[Segment]:
     segs = []
-    for i, ((s, e), ja) in enumerate(zip(regions, texts)):
+    # strict=True surfaces region/transcript mismatches instead of silently dropping lines.
+    for i, ((s, e), ja) in enumerate(zip(regions, texts, strict=True)):
         ja = ja.strip()
         segs.append(Segment(id=i, start=round(s, 3), end=round(e, 3), ja=ja, kind=classify(ja)))
     return segs

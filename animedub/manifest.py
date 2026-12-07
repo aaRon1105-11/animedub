@@ -7,6 +7,7 @@ its own and a human can edit lines (text, speaker, kind) between stages.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -47,9 +48,11 @@ class Job:
     segments: list[Segment] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        # Keep everything JSON-serialisable even if Paths are passed in.
-        self.source, self.workdir = str(self.source), str(self.workdir)
-        self.paths = {k: str(v) for k, v in self.paths.items()}
+        # Keep everything JSON-serialisable and resolve workdir/paths up front
+        # so subprocess workers that chdir (e.g. IndexTTS) still find files.
+        self.source = str(self.source)
+        self.workdir = os.path.abspath(os.fspath(self.workdir))
+        self.paths = {k: os.path.abspath(os.fspath(v)) for k, v in self.paths.items()}
 
     @property
     def wd(self) -> Path:
