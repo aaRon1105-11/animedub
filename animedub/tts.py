@@ -28,6 +28,8 @@ class TTSWorker:
         worker_script: str | Path | None = None,
         python_executable: str | Path | None = None,
     ) -> None:
+        self._args = dict(ready_timeout=ready_timeout, worker_script=worker_script,
+                          python_executable=python_executable)
         worker = Path(worker_script) if worker_script is not None else TTS_WORKER
         python = Path(python_executable) if python_executable is not None else INDEX_TTS_PYTHON
         env = os.environ.copy()
@@ -187,9 +189,13 @@ class TTSWorker:
             try:
                 return response_queue.get(timeout=timeout)
             except queue.Empty:
+                tail = self._tail()
+                # The worker is still busy with this line and would answer every
+                # later request late. Restart it so the next line starts clean.
+                self._restart()
                 raise TimeoutError(
-                    f"TTS synthesis timed out after {timeout:g}s"
-                    + (f"\nstderr tail:\n{self._tail()}" if self._tail() else "")
+                    f"TTS synthesis timed out after {timeout:g}s (worker restarted)"
+                    + (f"\nstderr tail:\n{tail}" if tail else "")
                 )
         finally:
             with self._pending_lock:
@@ -209,9 +215,24 @@ class TTSWorker:
                 self._proc.wait(timeout=10)
             except (BrokenPipeError, OSError, subprocess.TimeoutExpired):
                 if self._proc.poll() is None:
-                    self._proc.terminate()
-                    try:
-                        self._proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        self._proc.kill()
-                        self._proc.wait(timeout=5)
+                    self._kill_tree()
+
+    def _restart(self) -> None:
+        self._kill_tree()
+        for t in (self._reader, self._stderr_reader):
+            t.join(timeout=10)     # old readers must finish before new queues exist
+        self.__init__(**self._args)
+
+    def _kill_tree(self) -> None:
+        """Kill the worker AND its children. On Windows a venv's python.exe is a
+        launcher that spawns the real interpreter; terminating only the
+        launcher leaves the model process alive, holding VRAM and the GPU lock."""
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self._proc.pid)],
+                           capture_output=True)
+        else:
+            self._proc.kill()
+        try:
+            self._proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass

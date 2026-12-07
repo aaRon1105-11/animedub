@@ -86,3 +86,13 @@ def test_merge_regions():
 def test_syllables():
     assert count_syllables("Wait up, Iruma!") in (5, 6)
     assert count_syllables("No way!") == 2
+
+
+def test_gpu_lock_taken_over_from_dead_owner(tmp_path, monkeypatch):
+    from animedub import gpulock
+    lock = tmp_path / "gpu.lock"
+    monkeypatch.setattr(gpulock, "LOCK", lock)
+    lock.write_text("999999 crashed-worker Mon")          # a PID that does not exist
+    with gpulock.gpu_lock("test", poll=0.01):
+        assert lock.read_text().split()[0] != "999999"
+    assert not lock.exists()
