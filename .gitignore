@@ -9,3 +9,4 @@ __pycache__/
 *.mkv
 *.egg-info/
 .pytest_cache/
+ui/target/

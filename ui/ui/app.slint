@@ -1,0 +1,391 @@
+// AnimeDub UI - brutalist, TE-like
+export enum AppPhase { idle, ready, running, done, error }
+
+export enum StageState { idle, active, done, skipped, error }
+
+export struct StageView {
+    key: string,
+    label: string,
+    state: StageState,
+}
+
+export struct LineProgress {
+    text: string,
+}
+
+export component MainWindow inherits Window {
+    title: "ANIMEDUB";
+    width: 760px;
+    height: 540px;
+    background: #0E0E0E;
+
+    in-out property <AppPhase> phase: AppPhase.idle;
+    in-out property <string> file-path: "";
+    in-out property <string> file-label: "DROP VIDEO OR AUDIO HERE";
+    in-out property <string> file-size-label: "";
+    in-out property <string> start-text: "";
+    in-out property <string> length-text: "";
+    in-out property <string> quality: "FAST";
+    in-out property <[StageView]> stages: [
+        { key: "separate", label: "SEPARATE", state: StageState.idle },
+        { key: "speakers", label: "SPEAKERS", state: StageState.idle },
+        { key: "translate", label: "TRANSLATE", state: StageState.idle },
+        { key: "voice", label: "VOICE", state: StageState.idle },
+        { key: "best_take", label: "BEST TAKE", state: StageState.idle },
+        { key: "mix", label: "MIX", state: StageState.idle },
+    ];
+    in-out property <string> progress-text: "";
+    in-out property <string> elapsed-text: "0:00";
+    in-out property <string> log-text: "";
+    in-out property <bool> log-open: false;
+    in-out property <string> output-path: "";
+    in-out property <string> error-message: "";
+
+    callback browse-clicked();
+    callback drop-file(string);
+    callback clear-file();
+    callback start-dub();
+    callback cancel-run();
+    callback toggle-log();
+    callback play-output();
+    callback open-folder();
+    callback dub-another();
+
+    // drop highlight
+    in-out property <bool> drag-hover: false;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        // Header
+        Rectangle {
+            height: 36px;
+            background: #161616;
+            border-width: 1px;
+            border-color: #2A2A2A;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                alignment: start;
+                Text {
+                    text: "ANIMEDUB";
+                    color: #EDEDED;
+                    font-family: "Bahnschrift";
+                    font-size: 18px;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Text {
+                    text: phase == AppPhase.running ? "RUNNING" : (phase == AppPhase.done ? "DONE" : (phase == AppPhase.error ? "ERROR" : "IDLE"));
+                    color: phase == AppPhase.error ? #FF3B30 : (phase == AppPhase.running ? #FF5A1F : #7A7A7A);
+                    font-family: "Bahnschrift";
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Main area
+        if phase == AppPhase.idle || phase == AppPhase.ready : Rectangle {
+            vertical-stretch: 1;
+            background: drag-hover ? #1A1A1A : #161616;
+            border-width: 1px;
+            border-color: drag-hover ? #FF5A1F : #2A2A2A;
+
+            // Drop zone / ready content
+            TouchArea {
+                clicked => {
+                    if phase == AppPhase.idle {
+                        root.browse-clicked();
+                    }
+                }
+                width: 100%;
+                height: 100%;
+            }
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+
+                if phase == AppPhase.idle : VerticalLayout {
+                    spacing: 8px;
+                    alignment: center;
+                    Text {
+                        text: root.file-label;
+                        color: #EDEDED;
+                        font-family: "Bahnschrift";
+                        font-size: 20px;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "or click to browse";
+                        color: #7A7A7A;
+                        font-family: "Bahnschrift";
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "MKV MP4 AVI MOV WEBM M4V TS WAV MP3 FLAC M4A AAC OGG OPUS";
+                        color: #7A7A7A;
+                        font-family: "Bahnschrift";
+                        font-size: 10px;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                if phase == AppPhase.ready : VerticalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: "FILE";
+                        color: #7A7A7A;
+                        font-family: "Bahnschrift";
+                        font-size: 10px;
+                    }
+                    Text {
+                        text: root.file-path;
+                        color: #EDEDED;
+                        font-family: "Consolas";
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.file-size-label;
+                        color: #7A7A7A;
+                        font-family: "Consolas";
+                        font-size: 11px;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 16px;
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text { text: "START (S)"; color: #7A7A7A; font-family: "Bahnschrift"; font-size: 10px; }
+                            Rectangle {
+                                height: 30px;
+                                background: #0E0E0E;
+                                border-width: 1px;
+                                border-color: #2A2A2A;
+                                start_in := TextInput {
+                                    text <=> root.start-text;
+                                    color: #EDEDED;
+                                    font-family: "Consolas";
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: left;
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text { text: "LENGTH (S)"; color: #7A7A7A; font-family: "Bahnschrift"; font-size: 10px; }
+                            Rectangle {
+                                height: 30px;
+                                background: #0E0E0E;
+                                border-width: 1px;
+                                border-color: #2A2A2A;
+                                len_in := TextInput {
+                                    text <=> root.length-text;
+                                    color: #EDEDED;
+                                    font-family: "Consolas";
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: left;
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    Text {
+                        text: "whole episode can take hours";
+                        color: #7A7A7A;
+                        font-family: "Bahnschrift";
+                        font-size: 10px;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "QUALITY"; color: #7A7A7A; font-family: "Bahnschrift"; font-size: 10px; vertical-alignment: center; }
+                        Rectangle {
+                            width: 70px; height: 28px;
+                            background: root.quality == "FAST" ? #FF5A1F : #161616;
+                            border-width: 1px;
+                            border-color: #2A2A2A;
+                            TouchArea { clicked => { root.quality = "FAST"; } }
+                            Text { text: "FAST"; color: root.quality == "FAST" ? #0E0E0E : #EDEDED; font-family: "Bahnschrift"; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        Rectangle {
+                            width: 70px; height: 28px;
+                            background: root.quality == "BEST" ? #FF5A1F : #161616;
+                            border-width: 1px;
+                            border-color: #2A2A2A;
+                            TouchArea { clicked => { root.quality = "BEST"; } }
+                            Text { text: "BEST"; color: root.quality == "BEST" ? #0E0E0E : #EDEDED; font-family: "Bahnschrift"; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 40px;
+                            background: #FF5A1F;
+                            TouchArea { clicked => { root.start-dub(); } }
+                            Text { text: "DUB IT"; color: #0E0E0E; font-family: "Bahnschrift"; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        Rectangle {
+                            width: 140px;
+                            height: 40px;
+                            background: #161616;
+                            border-width: 1px;
+                            border-color: #2A2A2A;
+                            TouchArea { clicked => { root.clear-file(); } }
+                            Text { text: "CHANGE FILE"; color: #EDEDED; font-family: "Bahnschrift"; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Running view
+        if phase == AppPhase.running : Rectangle {
+            vertical-stretch: 1;
+            background: #161616;
+            border-width: 1px;
+            border-color: #2A2A2A;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+
+                Text { text: "STAGES"; color: #7A7A7A; font-family: "Bahnschrift"; font-size: 10px; }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    for st in root.stages : Rectangle {
+                        horizontal-stretch: 1;
+                        height: 54px;
+                        background: st.state == StageState.active ? #FF5A1F : #0E0E0E;
+                        border-width: 1px;
+                        border-color: st.state == StageState.error ? #FF3B30 : #2A2A2A;
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 2px;
+                            Text {
+                                text: st.label;
+                                color: st.state == StageState.active ? #0E0E0E : (st.state == StageState.error ? #FF3B30 : (st.state == StageState.skipped ? #7A7A7A : #EDEDED));
+                                font-family: "Bahnschrift";
+                                font-size: 10px;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: st.state == StageState.done ? "DONE" : (st.state == StageState.active ? "RUN" : (st.state == StageState.skipped ? "SKIP" : (st.state == StageState.error ? "ERR" : " ")));
+                                color: st.state == StageState.active ? #0E0E0E : (st.state == StageState.error ? #FF3B30 : (st.state == StageState.skipped ? #7A7A7A : #7A7A7A));
+                                font-family: "Consolas";
+                                font-size: 9px;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: 6px; background: #2A2A2A; }
+                Text { text: root.progress-text; color: #EDEDED; font-family: "Consolas"; font-size: 12px; }
+                Text { text: "ELAPSED " + root.elapsed-text; color: #7A7A7A; font-family: "Consolas"; font-size: 11px; }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        width: 120px; height: 32px;
+                        background: #161616;
+                        border-width: 1px;
+                        border-color: #FF3B30;
+                        TouchArea { clicked => { root.cancel-run(); } }
+                        Text { text: "CANCEL"; color: #FF3B30; font-family: "Bahnschrift"; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    Rectangle {
+                        width: 140px; height: 32px;
+                        background: #161616;
+                        border-width: 1px;
+                        border-color: #2A2A2A;
+                        TouchArea { clicked => { root.toggle-log(); } }
+                        Text { text: root.log-open ? "HIDE LOG" : "SHOW LOG"; color: #EDEDED; font-family: "Bahnschrift"; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+            }
+        }
+
+        // Done view
+        if phase == AppPhase.done : Rectangle {
+            vertical-stretch: 1;
+            background: #161616;
+            border-width: 1px;
+            border-color: #2A2A2A;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Text { text: "DONE"; color: #EDEDED; font-family: "Bahnschrift"; font-size: 24px; }
+                Text { text: "OUTPUT"; color: #7A7A7A; font-family: "Bahnschrift"; font-size: 10px; }
+                Text { text: root.output-path; color: #EDEDED; font-family: "Consolas"; font-size: 12px; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle { width: 90px; height: 34px; background: #FF5A1F; TouchArea { clicked => { root.play-output(); } } Text { text: "PLAY"; color: #0E0E0E; font-family: "Bahnschrift"; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
+                    Rectangle { width: 140px; height: 34px; background: #161616; border-width: 1px; border-color: #2A2A2A; TouchArea { clicked => { root.open-folder(); } } Text { text: "OPEN FOLDER"; color: #EDEDED; font-family: "Bahnschrift"; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
+                    Rectangle { width: 140px; height: 34px; background: #161616; border-width: 1px; border-color: #2A2A2A; TouchArea { clicked => { root.dub-another(); } } Text { text: "DUB ANOTHER"; color: #EDEDED; font-family: "Bahnschrift"; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } }
+                }
+            }
+        }
+
+        // Error view
+        if phase == AppPhase.error : Rectangle {
+            vertical-stretch: 1;
+            background: #161616;
+            border-width: 1px;
+            border-color: #FF3B30;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Text { text: "ERROR"; color: #FF3B30; font-family: "Bahnschrift"; font-size: 24px; }
+                Text { text: root.error-message; color: #EDEDED; font-family: "Consolas"; font-size: 12px; wrap: word-wrap; }
+                Rectangle {
+                    width: 160px; height: 34px; background: #161616; border-width: 1px; border-color: #2A2A2A;
+                    TouchArea { clicked => { root.toggle-log(); root.log-open = true; } }
+                    Text { text: "SHOW LOG"; color: #EDEDED; font-family: "Bahnschrift"; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Rectangle {
+                    width: 160px; height: 34px; background: #161616; border-width: 1px; border-color: #2A2A2A;
+                    TouchArea { clicked => { root.dub-another(); } }
+                    Text { text: "DUB ANOTHER"; color: #EDEDED; font-family: "Bahnschrift"; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+        }
+
+        // Log drawer
+        if log-open : Rectangle {
+            height: 180px;
+            background: #0E0E0E;
+            border-width: 1px;
+            border-color: #2A2A2A;
+            VerticalLayout {
+                padding: 6px;
+                Text { text: "LOG"; color: #7A7A7A; font-family: "Bahnschrift"; font-size: 10px; }
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: #0E0E0E;
+                    border-width: 1px;
+                    border-color: #2A2A2A;
+                    Flickable {
+                        content-height: log-content.preferred-height;
+                        log-content := Text {
+                            text: root.log-text;
+                            color: #EDEDED;
+                            font-family: "Consolas";
+                            font-size: 11px;
+                            wrap: no-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
