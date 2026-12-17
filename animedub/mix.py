@@ -206,26 +206,51 @@ def _trailing_mean(g: np.ndarray, n: int) -> np.ndarray:
     return ((c[n:] - c[:-n]) / n).astype("float32")
 
 
+def _has_video_stream(source: str) -> bool:
+    """Probe for a video stream without assuming the input is a container."""
+    cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0",
+           "-show_entries", "stream=index", "-of", "csv=p=0", source]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 0 and bool((getattr(res, "stdout", "") or "").strip())
+
+
 def mux(job: Job, out_path: Path | None = None) -> Path:
-    """Write a video with the English dub as track 1 and the original
-    Japanese audio as track 2. The source file is only read."""
+    """Write dubbed output with the English dub as track 1 and Japanese as track 2."""
+    import soundfile as sf
+
+    dur = job.clip_dur if job.clip_dur is not None else sf.info(str(job.path("clip"))).duration
+    audio_tail = ["-c:a", "aac", "-b:a", "192k",
+                  "-metadata:s:a:0", "language=eng", "-metadata:s:a:0", "title=English (AI dub)",
+                  "-metadata:s:a:1", "language=jpn", "-metadata:s:a:1", "title=Japanese (original)",
+                  "-disposition:a:0", "default", "-disposition:a:1", "0"]
+
+    if not _has_video_stream(job.source):
+        out_path = out_path or job.wd / "dubbed.m4a"
+        head = ["ffmpeg", "-y", "-ss", f"{job.clip_start:.3f}",
+                "-i", job.source, "-i", str(job.path("dub_mix")), "-i", str(job.path("clip")),
+                "-map", "1:a", "-map", "2:a",
+                "-map_chapters", "-1", "-map_metadata", "-1",
+                "-t", f"{dur:.3f}"]
+        subprocess.run(head + audio_tail + [str(out_path)], check=True, capture_output=True)
+        job.paths["dubbed_video"] = str(out_path)
+        job.paths["dubbed_audio"] = str(out_path)
+        job.save()
+        return out_path
+
     out_path = out_path or job.wd / "dubbed.mp4"
     head = ["ffmpeg", "-y", "-ss", f"{job.clip_start:.3f}",
             "-i", job.source, "-i", str(job.path("dub_mix")), "-i", str(job.path("clip")),
             "-map", "0:v:0", "-map", "1:a", "-map", "2:a",
-            "-map_chapters", "-1", "-map_metadata", "-1"]   # the episode's chapters would span 24 min
-    import soundfile as sf
-    dur = job.clip_dur if job.clip_dur is not None else sf.info(str(job.path("clip"))).duration
-    head += ["-t", f"{dur:.3f}"]                          # output option: cut all streams together
-    tail = ["-c:a", "aac", "-b:a", "192k",
-            "-metadata:s:a:0", "language=eng", "-metadata:s:a:0", "title=English (AI dub)",
-            "-metadata:s:a:1", "language=jpn", "-metadata:s:a:1", "title=Japanese (original)",
-            "-disposition:a:0", "default", "-disposition:a:1", "0", str(out_path)]
+            "-map_chapters", "-1", "-map_metadata", "-1",
+            "-t", f"{dur:.3f}"]
     gpu = ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "21"]
     cpu = ["-c:v", "libx264", "-preset", "medium", "-crf", "20"]
-    res = subprocess.run(head + gpu + tail, capture_output=True)
-    if res.returncode != 0:                      # no NVENC available: fall back to CPU
-        subprocess.run(head + cpu + tail, check=True, capture_output=True)
+    res = subprocess.run(head + gpu + audio_tail + [str(out_path)], capture_output=True)
+    if res.returncode != 0:
+        subprocess.run(head + cpu + audio_tail + [str(out_path)], check=True, capture_output=True)
     job.paths["dubbed_video"] = str(out_path)
     job.save()
     return out_path

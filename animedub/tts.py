@@ -149,6 +149,7 @@ class TTSWorker:
         emo_vector: list[float] | None = None,
         lang: str = "EN",
         timeout: float = 300,
+        num_beams: int | None = None,
     ) -> dict[str, Any]:
         """Synthesize one line or raise TimeoutError if the worker stops responding.
 
@@ -179,6 +180,8 @@ class TTSWorker:
             "out": os.path.abspath(os.fspath(out)),
             "lang": lang,
         }
+        if num_beams is not None:
+            request["num_beams"] = int(num_beams)
         try:
             try:
                 with self._stdin_lock:

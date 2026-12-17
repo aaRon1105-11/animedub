@@ -14,6 +14,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 INDEX_TTS_DIR = PROJECT / "engines" / "index-tts"
 MODEL_DIR = Path(os.environ.get("ANIMEDUB_MODELS", Path.home() / ".cache" / "animedub-models")) / "indextts"
 CFG_PATH = MODEL_DIR / "config.yaml"
+CACHE_MIN_FREE_BYTES = int(float(os.environ.get("ANIMEDUB_TTS_MIN_FREE_GB", "1.0")) * 2**30)
 
 
 def _protocol_json(value: dict[str, Any]) -> str:
@@ -117,6 +118,10 @@ def main() -> int:
                     # emotion, so it goes through the library's normalize_emo_vec
                     # (per-emotion bias + sum capped at 0.8), which infer() itself
                     # never calls.
+                    # Optional generation override (IndexTTS default num_beams=3).
+                    gen = {}
+                    if req.get("num_beams") is not None:
+                        gen["num_beams"] = max(1, int(req["num_beams"]))
                     emo_vec = req.get("emo_vector")
                     emo_audio = req.get("emo")
                     if emo_vec is not None:
@@ -144,6 +149,7 @@ def main() -> int:
                         more_segment_before=0,
                         duration_factor=float(req.get("duration_factor", 1.0)),
                         text_normalization=True,
+                        **gen,
                     )
                     if result is None:
                         raise RuntimeError("IndexTTS infer returned no result")
@@ -153,9 +159,16 @@ def main() -> int:
                     import soundfile as sf
                     info = sf.info(out)
                     sec = float(info.duration)
-                    gc.collect()
+                    # Releasing the CUDA cache after every line makes the next line
+                    # re-allocate it, so keep it while the card has headroom. Once
+                    # free VRAM gets low (other apps count too), release it: on
+                    # Windows a full card silently spills into shared system
+                    # memory and every take gets 10-20x slower.
                     if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                        free_b, _ = torch.cuda.mem_get_info()
+                        if free_b < CACHE_MIN_FREE_BYTES:
+                            gc.collect()
+                            torch.cuda.empty_cache()
                     response = {
                         "id": request_id, "ok": True, "out": out, "sec": sec,
                         "wall": round(time.perf_counter() - request_start, 3),

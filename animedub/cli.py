@@ -12,9 +12,17 @@ import traceback
 from collections import Counter
 from pathlib import Path
 
+from . import progress
+
 from .manifest import Job
 
 STAGES = ("prepare", "asr", "speakers", "prosody", "director", "translate", "dub", "rerank", "mix", "mux")
+STAGE_GROUPS = {
+    "prepare": "separate",
+    "asr": "translate", "director": "translate", "translate": "translate",
+    "speakers": "speakers", "prosody": "speakers",
+    "dub": "voice", "rerank": "best_take", "mix": "mix", "mux": "mix",
+}
 
 
 def _configure_utf8() -> None:
@@ -167,6 +175,9 @@ def _run_stage(
     if name in ("translate", "dub"):
         if err := _require_tool("claude", "required for translate/dub"):
             print(err, file=sys.stderr)
+            progress.emit("stage", stage=name, group=STAGE_GROUPS[name], state="error",
+                          sec=None, counts=None)
+            progress.emit("error", stage=name, msg=err)
             return 1
 
     t0 = time.perf_counter()
@@ -175,6 +186,9 @@ def _run_stage(
             if not no_preflight:
                 from . import preflight
                 if not preflight.confirm(name):
+                    progress.emit("stage", stage=name, group=STAGE_GROUPS[name], state="error",
+                                  sec=round(time.perf_counter() - t0, 3), counts=None)
+                    progress.emit("error", stage=name, msg="preflight cancelled")
                     return 3
             from . import separate
             separate.prepare(job)
@@ -182,12 +196,18 @@ def _run_stage(
             if not no_preflight:
                 from . import preflight
                 if not preflight.confirm(name):
+                    progress.emit("stage", stage=name, group=STAGE_GROUPS[name], state="error",
+                                  sec=round(time.perf_counter() - t0, 3), counts=None)
+                    progress.emit("error", stage=name, msg="preflight cancelled")
                     return 3
             from . import asr
             try:
                 asr.transcribe(job)
             except asr.WrongLanguageError as exc:
                 print(str(exc), file=sys.stderr)
+                progress.emit("stage", stage=name, group=STAGE_GROUPS[name], state="error",
+                              sec=round(time.perf_counter() - t0, 3), counts=None)
+                progress.emit("error", stage=name, msg=str(exc))
                 return 2
         elif name == "speakers":
             from . import speakers
@@ -198,16 +218,23 @@ def _run_stage(
         elif name == "prosody":
             if not job.settings.get("enable_prosody", False):
                 print("[prosody] skipped (disabled)")
+                progress.emit("stage", stage=name, group=STAGE_GROUPS[name], state="skip",
+                              sec=None, counts=None)
                 return 0
             if not no_preflight:
                 from . import preflight
                 if not preflight.confirm(name):
+                    progress.emit("stage", stage=name, group=STAGE_GROUPS[name], state="error",
+                                  sec=round(time.perf_counter() - t0, 3), counts=None)
+                    progress.emit("error", stage=name, msg="preflight cancelled")
                     return 3
             prosody = importlib.import_module("animedub.prosody")
             prosody.run(job)
         elif name == "director":
             if not job.settings.get("enable_director", False):
                 print("[director] skipped (disabled)")
+                progress.emit("stage", stage=name, group=STAGE_GROUPS[name], state="skip",
+                              sec=None, counts=None)
                 return 0
             director = importlib.import_module("animedub.director")
             director.run(job, context=context, glossary=glossary, model=model, series_state=series_state)
@@ -218,6 +245,9 @@ def _run_stage(
             if not no_preflight:
                 from . import preflight
                 if not preflight.confirm(name):
+                    progress.emit("stage", stage=name, group=STAGE_GROUPS[name], state="error",
+                                  sec=round(time.perf_counter() - t0, 3), counts=None)
+                    progress.emit("error", stage=name, msg="preflight cancelled")
                     return 3
             from . import dub, tts
             with tts.TTSWorker() as w:
@@ -225,14 +255,18 @@ def _run_stage(
             dt = time.perf_counter() - t0
             print(f"[{name}] {dt:.1f} s")
             print(f"  {counts}")
+            progress.emit("stage", stage=name, group=STAGE_GROUPS[name], state="done",
+                          sec=round(dt, 3), counts=counts)
             return 0
         elif name == "rerank":
             from . import settings
             if settings.get(job, "rerank_n") <= 1:
                 print("[rerank] skipped (disabled)")
+                progress.emit("stage", stage=name, group=STAGE_GROUPS[name], state="skip",
+                              sec=None, counts=None)
                 return 0
             rerank = importlib.import_module("animedub.rerank")
-            rerank.run(job)
+            counts = rerank.run(job)
         elif name == "mix":
             from . import mix
             mix.render(job)
@@ -247,16 +281,22 @@ def _run_stage(
             f"[{name}] failed: {type(exc).__name__}: {exc}\njob: {job.wd / 'job.json'}",
             file=sys.stderr,
         )
+        dt = time.perf_counter() - t0
+        progress.emit("stage", stage=name, group=STAGE_GROUPS[name], state="error",
+                      sec=round(dt, 3), counts=None)
+        progress.emit("error", stage=name, msg=f"{type(exc).__name__}: {exc}")
         if verbose:
             traceback.print_exc()
         return 1
 
     dt = time.perf_counter() - t0
     print(f"[{name}] {dt:.1f} s")
+    progress.emit("stage", stage=name, group=STAGE_GROUPS[name], state="done",
+                  sec=round(dt, 3), counts=(counts if name in ("dub", "rerank") and "counts" in locals() else None))
     return 0
 
 
-def cmd_run(args: argparse.Namespace) -> int:
+def _cmd_run(args: argparse.Namespace) -> int:
     if err := _require_tool("ffmpeg", "required for audio extraction and muxing"):
         print(err, file=sys.stderr)
         return 1
@@ -305,7 +345,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     asr_ran = False
     for stage in STAGES[from_idx : to_idx + 1]:
         if _should_skip(job, stage, args.from_stage, asr_ran=asr_ran):
+            progress.emit("stage", stage=stage, group=STAGE_GROUPS[stage], state="skip",
+                          sec=None, counts=None)
             continue
+        progress.emit("stage", stage=stage, group=STAGE_GROUPS[stage], state="start",
+                      sec=None, counts=None)
         rc = _run_stage(
             stage,
             job,
@@ -325,7 +369,45 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_stage(args: argparse.Namespace) -> int:
+def cmd_run(args: argparse.Namespace) -> int:
+    rc = 1
+    original_stdout = sys.stdout
+    workdir = (Path(args.workdir).resolve() if args.workdir
+               else _default_workdir(args.video, args.start, args.dur))
+    if getattr(args, "json_progress", False):
+        if hasattr(original_stdout, "reconfigure"):
+            original_stdout.reconfigure(encoding="utf-8", errors="replace")
+        progress.enable(original_stdout)
+        sys.stdout = sys.stderr
+        from_idx = STAGES.index(args.from_stage) if args.from_stage else 0
+        to_idx = STAGES.index(args.to_stage) if args.to_stage else len(STAGES) - 1
+        progress.emit("run_start", workdir=str(workdir), video=str(Path(args.video).resolve()),
+                      stages=list(STAGES[from_idx:to_idx + 1]))
+    try:
+        rc = _cmd_run(args)
+        if rc != 0 and getattr(args, "json_progress", False):
+            progress.emit("error", stage=None, msg=f"run failed with rc={rc}")
+        return rc
+    except Exception as exc:
+        if getattr(args, "json_progress", False):
+            progress.emit("error", stage=None, msg=f"{type(exc).__name__}: {exc}")
+        raise
+    finally:
+        if getattr(args, "json_progress", False):
+            manifest = workdir / "job.json"
+            output = None
+            if manifest.is_file():
+                try:
+                    job = Job.load(workdir)
+                    output = job.paths.get("dubbed_video")
+                except Exception:
+                    output = None
+            progress.emit("done", rc=rc, output=output, workdir=str(workdir))
+            sys.stdout = original_stdout
+            progress.disable()
+
+
+def _cmd_stage(args: argparse.Namespace) -> int:
     if err := _require_tool("ffmpeg", "required for audio extraction and muxing"):
         print(err, file=sys.stderr)
         return 1
@@ -357,6 +439,21 @@ def cmd_stage(args: argparse.Namespace) -> int:
         no_preflight=getattr(args, "no_preflight", False),
         series_state=Path(args.series_state) if args.series_state else None,
     )
+
+
+def cmd_stage(args: argparse.Namespace) -> int:
+    original_stdout = sys.stdout
+    if getattr(args, "json_progress", False):
+        if hasattr(original_stdout, "reconfigure"):
+            original_stdout.reconfigure(encoding="utf-8", errors="replace")
+        progress.enable(original_stdout)
+        sys.stdout = sys.stderr
+    try:
+        return _cmd_stage(args)
+    finally:
+        if getattr(args, "json_progress", False):
+            sys.stdout = original_stdout
+            progress.disable()
 
 
 def _trunc(text: str, limit: int) -> str:
@@ -506,6 +603,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_emotion_flags(p_run)
     p_run.add_argument("--no-preflight", action="store_true", help="Skip GPU/RAM preflight checks")
     p_run.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS, help="Print full tracebacks")
+    p_run.add_argument("--json-progress", action="store_true", help="Emit JSON progress events to stdout")
     p_run.set_defaults(func=cmd_run)
 
     p_status = sub.add_parser("status", help="Show segment table and summary for a job")
@@ -524,6 +622,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_emotion_flags(p_stage)
     p_stage.add_argument("--no-preflight", action="store_true", help="Skip GPU/RAM preflight checks")
     p_stage.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS, help="Print full tracebacks")
+    p_stage.add_argument("--json-progress", action="store_true", help="Emit JSON progress events to stdout")
     p_stage.set_defaults(func=cmd_stage)
 
     p_compare = sub.add_parser("compare", help="Evaluate a dubbed job against an official reference video")

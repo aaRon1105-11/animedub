@@ -147,10 +147,12 @@ def test_too_long_first_take_retakes_clamped_at_min_df_with_note(tmp_path, monke
     job = Job(
         source="ep.mp4", clip_start=0.0, clip_dur=3.0, workdir=str(wd),
         paths={"vocals": str(voc_path)},
-        segments=[Segment(id=0, start=0.5, end=1.5, kind="speech", ja="長い台詞", en="A" * 30)],
+        segments=[Segment(id=0, start=0.5, end=1.5, kind="speech", ja="長い台詞", en="A" * 22)],
     )
     monkeypatch.setattr(translate, "shorten", lambda *a, **kw: None)
-    w = FakeWorker(sec_per_char=0.10)  # 3.0s first take vs max_dur 1.6s -> want/d = 0.53 -> MIN_DF (0.80)
+    # 2.2s first take vs max_dur 1.6s -> want/d = 0.73 -> MIN_DF (0.80); at 0.80 it would be
+    # 1.76s <= 1.6*1.15, so the retake is worth making (not skipped as hopeless)
+    w = FakeWorker(sec_per_char=0.10)
     dub.run(job, w)
 
     assert len(w.calls) >= 2
@@ -341,3 +343,36 @@ def test_speaker_ref_falls_back_to_emotion_ref(tmp_path):
     assert w.calls[1]["spk"] == w.calls[1]["emo"]
     assert w.calls[2]["spk"] == str(ref_s1)
     assert w.calls[2]["spk"] != w.calls[2]["emo"]
+
+
+def test_predict_df_uses_speaker_pace_only_with_history():
+    s = Segment(id=0, start=0.0, end=1.0, kind="speech", ja="あ", en="one two three four five six seven eight", speaker="S0")
+    syl = translate.count_syllables(s.en)
+    assert dub.predict_df(s, 1.2, {}) == 1.0                       # no history: old behaviour
+    assert dub.predict_df(s, 1.2, {"S0": [3.0, 3.0]}) == 1.0        # too little history
+    slow = {"S0": [syl / 3.0] * 3}                                  # this text would take 3.0 s
+    assert dub.predict_df(s, 2.0, slow) == pytest.approx(max(dub.MIN_DF, 2.0 / 3.0))
+    fast = {"S0": [syl / 1.0] * 3}                                  # 1.0 s: fits, no change
+    assert dub.predict_df(s, 2.0, fast) == 1.0
+
+
+def test_hopeless_take_skips_retake_when_it_can_be_shortened(tmp_path, monkeypatch):
+    wd = tmp_path / "job"
+    wd.mkdir()
+    voc_path = _make_vocals(wd, 3.0, [(0.5, 1.5, -18.0)])
+    job = Job(source="ep.mp4", clip_start=0.0, clip_dur=3.0, workdir=str(wd),
+              paths={"vocals": str(voc_path)},
+              segments=[Segment(id=0, start=0.5, end=1.5, kind="speech", ja="長い台詞", en="A" * 30)])
+
+    def fake_shorten(job, ids, ratios, **kw):
+        for s in job.segments:
+            if s.id in ids:
+                s.en = "A" * 12
+        return set(ids)
+
+    monkeypatch.setattr(translate, "shorten", fake_shorten)
+    w = FakeWorker(sec_per_char=0.10)   # 3.0 s: too long even at MIN_DF (2.4 > 1.84)
+    dub.run(job, w)
+    # take 1 (hopeless, no retake) -> shorten -> take 2 of the new text, which fits
+    assert [c["text"] for c in w.calls] == ["A" * 30, "A" * 12]
+    assert any("retake skipped" in n for n in job.segments[0].notes)

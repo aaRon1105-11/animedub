@@ -22,12 +22,14 @@ the numbers alone.
 """
 from __future__ import annotations
 
+import time
+
 import shutil
 from pathlib import Path
 
 import numpy as np
 
-from . import audio, speakers
+from . import audio, progress, speakers
 from .manifest import Job
 
 SR = 16000
@@ -91,9 +93,13 @@ def run(job: Job) -> dict:
     voc, _ = audio.read(job.path("vocals"), sr=SR, channels=1)
     voc = voc[:, 0]
     speakers.load_model("cpu")          # 20 MB ECAPA on CPU; IndexTTS is not loaded now
+    t0 = time.perf_counter()
+    n = len(todo)
+    i = 0
     for s in todo:
         cands = [c for c in s.tts_params["candidates"] if Path(c["path"]).exists()]
         if len(cands) < 2:
+            n -= 1                      # nothing to choose; keep the progress total honest
             continue
         ja = audio.slice_sec(voc, SR, s.start, s.end)
         ja_vec = speakers.embed(ja) if len(ja) >= int(0.1 * SR) else None
@@ -113,4 +119,10 @@ def run(job: Job) -> dict:
             "metrics": [{k: (None if v is None else round(float(v), 4)) for k, v in mi.items()} for mi in m],
         }
         job.save()
+        i += 1
+        elapsed = time.perf_counter() - t0
+        eta = elapsed * max(0, n - i) / max(1, i)
+        progress.emit("line", stage="rerank", i=i, n=n, seg=s.id,
+                      speaker=str(s.speaker or ""), sec_per_take=round(elapsed / max(1, i), 3),
+                      takes=len(cands), elapsed_s=round(elapsed, 3), eta_s=round(eta, 3))
     return counts

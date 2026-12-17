@@ -26,10 +26,11 @@ is always better than a broken English line.
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
 import numpy as np
 
-from . import audio, fit, levels, settings, translate
+from . import audio, fit, levels, progress, settings, translate
 from .manifest import Job, Segment
 
 EMO_PAD = 0.05            # seconds of context around the original line for the emotion prompt
@@ -149,35 +150,67 @@ def _take(worker, job: Job, s: Segment, spk: str, emo: str, df: float, tag: str,
     return x
 
 
+MIN_RATE_SAMPLES = 3      # a speaker's own pace is trusted after this many takes
+
+
+def predict_df(s: Segment, max_dur: float, rates: dict[str, list[float]]) -> float:
+    """Starting duration_factor for a line's first take. IndexTTS's length
+    scales ~linearly with duration_factor (measured ratio/df 0.996 over 70
+    retakes), and a speaker's pace (syllables per second at df 1.0) is stable
+    within a job, so a line that will clearly overrun its slot can start at
+    the right factor instead of spending a whole take finding out. Lines
+    without enough history for their speaker start at 1.0 (old behaviour)."""
+    hist = rates.get(s.speaker or "", [])
+    syl = translate.count_syllables(s.en)
+    if len(hist) < MIN_RATE_SAMPLES or syl <= 0:
+        return 1.0
+    pred = syl / float(np.median(hist))
+    if pred <= max_dur * fit.MAX_SPEEDUP:
+        return 1.0
+    return float(np.clip(max_dur / pred, MIN_DF, MAX_DF))
+
+
 def _dub_line(worker, job: Job, s: Segment, max_dur: float, voc: np.ndarray, vsr: int,
-             cand: int = 0) -> fit.FitResult | None:
+             cand: int = 0, df0: float = 1.0, can_shorten: bool = False) -> fit.FitResult | None:
     """One line: take, correct the pacing once, fit. Returns None on TTS failure.
     `cand` > 0 makes an extra best-of-N candidate (own file names; IndexTTS
-    samples, so each take differs)."""
+    samples, so each take differs). `df0` is the first take's duration_factor.
+    With `can_shorten` a take that cannot fit even at MIN_DF skips the retake:
+    the line is going to be re-translated shorter anyway."""
     emo = _emotion_ref(job, s, voc, vsr)
     spk = _speaker_ref(job, s, emo)
     how, why = route(job, s)
     vec = _vector_for(s) if how == "vector" else None
     s.tts_params = {"route": how, "route_reason": why}
     pre = f"c{cand}" if cand else ""
-    df = 1.0
-    x = _take(worker, job, s, spk, emo, df, pre + "a", vec)
+    df = float(np.clip(df0, MIN_DF, MAX_DF))
+    tag = pre + "a" if abs(df - 1.0) < 0.005 else f"{pre}a{df:.2f}"
+    x = _take(worker, job, s, spk, emo, df, tag, vec)
     if x is None:
         return None
     d = len(x) / job.sr
+    syl = translate.count_syllables(s.en)
+    if d > 0 and syl > 0:
+        s.tts_params["syl_rate"] = round(syl / (d / df), 3)     # pace normalised to df 1.0
     # Aim the retake at the slot (too long) or at 85% of the original (much too short).
     want = None
-    if d > max_dur * fit.MAX_SPEEDUP:
+    limit = max_dur * fit.MAX_SPEEDUP
+    if d > limit:
         want = max_dur
+        if can_shorten and d * MIN_DF / df > limit:
+            want = None                     # hopeless at any allowed pace: shorten instead
+            s.notes.append("retake skipped: too long even at min duration_factor")
     elif d < 0.6 * s.dur:
         want = 0.85 * s.dur
     if want and d > 0:
-        df = float(np.clip(df * want / d, MIN_DF, MAX_DF))
-        if abs(df - 1.0) >= 0.03:
-            y = _take(worker, job, s, spk, emo, df, f"{pre}b{df:.2f}", vec)
+        new_df = float(np.clip(df * want / d, MIN_DF, MAX_DF))
+        if abs(new_df - df) >= 0.03:
+            y = _take(worker, job, s, spk, emo, new_df, f"{pre}b{new_df:.2f}", vec)
             if y is not None and len(y):
-                x = y
+                x, df = y, new_df
                 s.notes.append(f"duration_factor {df:.2f}")
+    if abs(df - 1.0) >= 0.005 and not any(n.startswith("duration_factor") for n in s.notes):
+        s.notes.append(f"duration_factor {df:.2f}")
     return fit.fit(x, job.sr, target=s.dur, max_dur=max_dur)
 
 
@@ -239,8 +272,11 @@ def _extra_candidates(worker, job: Job, s: Segment, first: fit.FitResult, max_du
     _finish(job, s, first, ref_line, p0)
     cands.append({"path": str(p0), "verdict": first.verdict, "stretch": round(first.stretch, 3),
                   "tts_path": keep_tts, "tts_params": keep_params})
+    # Same text, same voice: start where the first candidate's pacing ended up,
+    # so the extra takes rarely need a retake of their own.
+    df0 = float(keep_params.get("duration_factor", 1.0))
     for k in range(1, n):
-        r = _dub_line(worker, job, s, max_dur, voc, vsr, cand=k)
+        r = _dub_line(worker, job, s, max_dur, voc, vsr, cand=k, df0=df0)
         if r is None or len(r.audio) == 0:
             continue
         pk = cdir / f"{s.id:04d}_{k}.wav"
@@ -270,15 +306,44 @@ def run(job: Job, worker, context: str = "", glossary: str = "", model: str = tr
         return [s for s in job.speech_segments()
                 if s.en.strip() and not (s.fitted_path and Path(s.fitted_path).exists())]
 
+    # Each speaker's measured pace (syllables/s at duration_factor 1.0), seeded
+    # from lines finished in an earlier (resumed) run.
+    rates: dict[str, list[float]] = {}
+    for s in job.speech_segments():
+        sr_ = (s.tts_params or {}).get("syl_rate")
+        if sr_ and s.fitted_path:
+            rates.setdefault(s.speaker or "", []).append(float(sr_))
+
     fails_in_row = 0
     pending: list[Segment] = todo()
+    line_n = len(pending)
+    line_i = 0
+    line_t0 = time.perf_counter()
+    line_takes = 0
+    def emit_line(s: Segment) -> None:
+        nonlocal line_i, line_takes
+        line_i += 1
+        elapsed = time.perf_counter() - line_t0
+        candidates = (s.tts_params or {}).get("candidates")
+        takes = len(candidates) if isinstance(candidates, list) and candidates else 1
+        line_takes += takes
+        sec_per_take = elapsed / max(1, line_takes)
+        eta = elapsed * max(0, line_n - line_i) / max(1, line_i)
+        progress.emit("line", stage="dub", i=line_i, n=line_n, seg=s.id,
+                      speaker=str(s.speaker or ""), sec_per_take=round(sec_per_take, 3),
+                      takes=takes, elapsed_s=round(elapsed, 3), eta_s=round(eta, 3))
     for round_ in range(SHORTEN_ROUNDS + 1):
         held: dict[int, fit.FitResult] = {}       # too-long takes waiting for a shorter text
         for s in pending:
-            r = _dub_line(worker, job, s, room[s.id], voc, vsr)
+            df0 = predict_df(s, room[s.id], rates)
+            r = _dub_line(worker, job, s, room[s.id], voc, vsr, df0=df0,
+                          can_shorten=round_ < SHORTEN_ROUNDS)
+            if r is not None and (s.tts_params or {}).get("syl_rate"):
+                rates.setdefault(s.speaker or "", []).append(float(s.tts_params["syl_rate"]))
             if r is None:
                 s.status, s.fitted_path = "needs_review", None
                 counts["failed"] += 1
+                emit_line(s)
                 job.save()
                 fails_in_row += 1
                 if fails_in_row >= MAX_CONSECUTIVE_FAILS:
@@ -290,6 +355,7 @@ def run(job: Job, worker, context: str = "", glossary: str = "", model: str = tr
                 held[s.id] = r                     # ask for a shorter line, retake next round
                 continue
             finish(s, r)
+            emit_line(s)
             job.save()
         if not held:
             break
@@ -308,6 +374,7 @@ def run(job: Job, worker, context: str = "", glossary: str = "", model: str = tr
                 s.en, s.tts_path = before[i]
                 s.notes.append("shorten: no new text")
                 finish(s, r)
+                emit_line(s)
         counts["shortened"] += len(pending)
         job.save()
 

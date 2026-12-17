@@ -219,7 +219,9 @@ def test_dub_shorten_missing_id_wastes_retake_and_overcounts(tmp_path, monkeypat
     )
     counts = dub.run(job, LongWorker())
     assert counts["shortened"] == 0
-    assert len(calls) == 2  # shouldn't re-run round 1 on unchanged text
+    # 2.5 s for a ~1 s slot cannot fit even at MIN_DF, so the retake is skipped in
+    # favour of shortening; unchanged text then must not be re-synthesized either.
+    assert len(calls) == 1
 
 
 def test_translate_parse_lines_null_and_empty():

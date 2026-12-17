@@ -13,6 +13,8 @@ import os
 import subprocess
 import sys
 
+from . import progress
+
 # What the stage itself takes, on top of the ~1.3 GB the Windows desktop
 # always holds (IndexTTS-2.5 bf16 peaked at 7.3 GB total = ~6 GB its own).
 STAGE_VRAM_MB = {
@@ -234,6 +236,9 @@ def confirm(stage: str) -> bool:
     warnings = check(stage)
     for w in warnings:
         print(f"preflight: {w}", file=sys.stderr)
+        progress.emit("warn", msg=w)
+    if progress.enabled():
+        return True
     if all(w.startswith(INFO) for w in warnings) or not _interactive():
         return True
     try:
